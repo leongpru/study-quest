@@ -154,6 +154,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   padding: 8px 14px;
   border: 3px solid #22283a;
   background: #efe6c8;
+  color: var(--ink);
   box-shadow: inset 0 -4px 0 #c9bd97, inset 0 3px 0 #fffaf0, 2px 2px 0 rgba(0,0,0,0.35);
   font-size: 18px;
   font-weight: 700;
@@ -311,12 +312,18 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .tier-2 { background: #f6e3a0; }
 .tier-3 { background: #f2bfae; }
 
-.camp { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
-.camp-party { padding: 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.camp-party .mini { display: flex; flex-direction: column; align-items: center; font-size: 12px; font-weight: 700; width: 60px; }
-.camp-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.camp-actions .btn { font-size: 16px; }
-.enter-btn { grid-column: 1 / -1; font-size: 22px; min-height: 58px; }
+.camp {
+  display: flex; flex-direction: column; min-height: 0; gap: 6px;
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
+  padding: 0 4px 6px 0;
+}
+.camp-party { padding: 6px 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+.camp-party .mini { display: flex; flex-direction: column; align-items: center; font-size: 12px; font-weight: 700; width: 58px; }
+#five-subject-box { padding: 6px 8px !important; margin-top: 0 !important; flex-shrink: 0; font-size: 13px; }
+.camp-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex-shrink: 0; }
+.camp-actions .btn { font-size: 14px; min-height: 36px; padding: 5px 8px; }
+.enter-btn { grid-column: 1 / -1; font-size: 18px !important; min-height: 44px !important; padding: 6px 10px !important; }
+#btn-reset { grid-column: 1 / -1; }
 
 /* ---------------- 戰鬥 ---------------- */
 .battle-scene { background: #1b1a24; }
@@ -703,6 +710,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .rest-choices { display: flex; flex-direction: column; gap: 8px; }
 .hint-inline { font-size: 12px; color: #5d5a50; }
 @media (max-width: 900px) {
-  .climb-hub .climb-main { grid-template-columns: 1fr; }
+  .climb-hub .climb-main { grid-template-columns: 1fr; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .climb-hub .camp { overflow: visible; padding-right: 0; }
   .climb-map-wrap { max-height: 42vh; }
 }
