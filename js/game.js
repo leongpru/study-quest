@@ -1,8 +1,11 @@
 /*
- * game.js — 學識精靈地下城 主程式
+ * game.js — 學識精靈地下城 主程式（v2）
  * ---------------------------------------------------------
- * 畫面流程：標題 → 命名 → 選擇初始精靈 → 營地（地下城入口） → 戰鬥 → 回到營地
- * 存檔：每次狀態改變都自動寫入 localStorage。
+ * v2：寶可夢式戰鬥（速度／先制／STAB／複合屬性／能力階級／異常狀態）、
+ *     培育（種族值／IV／EV／性格）、金幣商店、刪去卡／提示卡、
+ *     連續戰鬥波次、題庫難度隨樓層。
+ * v3：殺戮尖塔式分岔爬塔（三幕＋終幕）、遺物、鑰匙解鎖終幕。
+ * 存檔：自動寫入 localStorage；舊存檔會自動升級到 v3。
  */
 (function () {
   "use strict";
@@ -11,6 +14,7 @@
   var D = window.GAME_DATA;
   var SUBJECTS = D.SUBJECTS;
   var SPECIES = D.SPECIES;
+  var NATURES = D.NATURES;
   var screenEl = document.getElementById("screen");
 
   /* ======================= 小工具 ======================= */
@@ -29,10 +33,18 @@
   }
   function $(sel, root) { return (root || screenEl).querySelector(sel); }
   function $all(sel, root) { return Array.prototype.slice.call((root || screenEl).querySelectorAll(sel)); }
+  function deepClone(o) { return JSON.parse(JSON.stringify(o)); }
 
   function speciesOf(mon) { return SPECIES[mon.sid]; }
   function subjectOfSpecies(sid) { return SPECIES[sid].subject; }
-  function elementOfSpecies(sid) { return SUBJECTS[SPECIES[sid].subject].element; }
+
+  function typesOf(monOrSid) {
+    var sid = typeof monOrSid === "string" ? monOrSid : monOrSid.sid;
+    var sp = SPECIES[sid];
+    if (sp.types && sp.types.length) return sp.types.slice();
+    return [SUBJECTS[sp.subject].element];
+  }
+  function primaryElement(sid) { return typesOf(sid)[0]; }
   function elementName(el) {
     for (var k in SUBJECTS) if (SUBJECTS[k].element === el) return SUBJECTS[k].elementName;
     return el;
@@ -41,22 +53,150 @@
     var s = SUBJECTS[subjectKey];
     return '<span class="tag" style="background:' + s.color + '">' + s.name + "・" + s.elementName + "</span>";
   }
-  function elementTagByElement(el) {
-    return subjectTag(D.ELEMENT_SUBJECT[el]);
+  function typeBadgesHtml(sid) {
+    return '<span class="type-badges">' + typesOf(sid).map(function (el) {
+      var sub = D.ELEMENT_SUBJECT[el];
+      var s = SUBJECTS[sub];
+      return '<span class="tag" style="background:' + s.color + '">' + s.elementName + "</span>";
+    }).join("") + "</span>";
+  }
+  function natureById(id) {
+    for (var i = 0; i < NATURES.length; i++) if (NATURES[i].id === id) return NATURES[i];
+    return NATURES[0];
+  }
+  function natureHint(n) {
+    if (!n.up) return "無能力修正";
+    var names = { hp: "HP", atk: "攻擊", def: "防禦", spd: "速度" };
+    return names[n.up] + "＋10%／" + names[n.down] + "－10%";
   }
 
-  function spriteEl(name, scale, opts) {
-    return window.Sprites.spriteCanvas(name, scale, opts);
-  }
+  function spriteEl(name, scale, opts) { return window.Sprites.spriteCanvas(name, scale, opts); }
   function mountSprite(container, name, scale, opts) {
     container.innerHTML = "";
     container.appendChild(spriteEl(name, scale, opts));
   }
 
   /* ======================= 存檔 ======================= */
-  var state = null;     // 永久進度
-  var battle = null;    // 戰鬥進行中的狀態
-  var view = "title";   // title | name | starter | hub | battle
+  var state = null;
+  var battle = null;
+  var view = "title";
+  var selectedFloor = 1;
+  var climbCursor = null; // selected node id on map
+  var climbUi = { panX: 0, panY: 0 };
+
+
+  /* ======================= v3 爬塔／遺物 ======================= */
+  function hasRelic(id) {
+    return !!(state && state.relics && state.relics.indexOf(id) >= 0);
+  }
+  function grantRelic(id, silent) {
+    if (!state.relics) state.relics = [];
+    if (state.relics.indexOf(id) >= 0) return false;
+    state.relics.push(id);
+    if (!silent) {
+      var r = window.Climb.relicById(id);
+      toast("獲得遺物「" + (r ? r.icon + r.name : id) + "」！");
+    }
+    return true;
+  }
+  function relicsHtml() {
+    if (!state.relics || !state.relics.length) return '<div class="relic-empty">尚未持有遺物。精英／寶箱會掉落。</div>';
+    return '<div class="relic-grid">' + state.relics.map(function (id) {
+      var r = window.Climb.relicById(id);
+      if (!r) return "";
+      return '<div class="relic-chip" title="' + esc(r.desc) + '"><span class="relic-ico">' + r.icon + '</span><b>' + esc(r.name) + "</b><small>" + esc(r.desc) + "</small></div>";
+    }).join("") + "</div>";
+  }
+  function ensureClimbMap(s) {
+    s = s || state;
+    if (!s) return;
+    if (!s.climbSeed) s.climbSeed = (Date.now() % 999983) + 1;
+    if (!s.climbAct) s.climbAct = 1;
+    if (!s.relics) s.relics = [];
+    if (s.climbKeys == null) s.climbKeys = 0;
+    if (!s.actsCleared) s.actsCleared = [];
+    if (s.climbEventPity == null) s.climbEventPity = 0;
+    if (s.retrainCost == null) s.retrainCost = CFG.RETRAIN_BASE_COST || 75;
+    var act = s.climbAct;
+    // If finale not unlocked, clamp to 1-3
+    if (act === 4 && !finaleUnlockedFor(s)) act = s.climbAct = 3;
+    s.climbMap = window.Climb.generateAct(s.climbSeed, act);
+    // Start available = row 0 nodes
+    if (!s.climbPath) s.climbPath = [];
+    if (!s.climbAvailable || !s.climbAvailable.length) {
+      if (!s.climbPath.length) {
+        s.climbAvailable = s.climbMap.rows[0].map(function (n) { return n.id; });
+        s.climbNode = null;
+      } else {
+        // rebuild available from last path node
+        var last = s.climbPath[s.climbPath.length - 1];
+        var node = window.Climb.findNode(s.climbMap.rows, last);
+        s.climbNode = last;
+        s.climbAvailable = node ? node.next.slice() : [];
+      }
+    }
+  }
+  function finaleUnlockedFor(s) {
+    s = s || state;
+    var act3 = (s.actsCleared || []).indexOf(3) >= 0 || (s.clearedFloors || []).indexOf(CFG.FINAL_BOSS_FLOOR) >= 0 || !!s.champion;
+    var maxed = 0;
+    var map = { math: false, chinese: false, english: false, science: false, social: false };
+    (s.party || []).concat(s.box || []).forEach(function (m) {
+      var sp = SPECIES[m.sid];
+      if (sp && sp.line !== "boss" && !sp.evolvesTo) map[sp.subject] = true;
+    });
+    D.SUBJECT_ORDER.forEach(function (k) { if (map[k]) maxed++; });
+    var keys = (s.climbKeys || 0) >= (CFG.CLIMB_KEYS_FOR_FINALE || 3);
+    return act3 && maxed >= D.SUBJECT_ORDER.length && keys;
+  }
+  function finaleUnlockHtml() {
+    var act3 = (state.actsCleared || []).indexOf(3) >= 0 || state.champion;
+    var map = maxedSubjectsMap();
+    var maxed = maxedSubjectCount();
+    var keys = state.climbKeys || 0;
+    var need = CFG.CLIMB_KEYS_FOR_FINALE || 3;
+    var badges = D.SUBJECT_ORDER.map(function (s) {
+      return '<span class="tag" style="background:' + (map[s] ? SUBJECTS[s].color : "#cfcaba") + '">' + SUBJECTS[s].name + (map[s] ? "✔" : "・") + "</span>";
+    }).join(" ");
+    return '<div class="finale-tracker pxbox">' +
+      "<b>終幕解鎖條件</b>" +
+      "<div>① 通關第三幕：" + (act3 ? "✔" : "尚未") + "</div>" +
+      "<div>② 五科各有一隻頂級進化（" + maxed + "/5）：" + badges + "</div>" +
+      "<div>③ 火焰精英鑰匙（" + keys + "/" + need + "）🔥</div>" +
+      (finaleUnlockedFor(state) ? '<div class="ok-line">已解鎖終幕・全知星龍！</div>' : "<div>三項齊備後可挑戰終幕。</div>") +
+      "</div>";
+  }
+  function findClimbNode(id) {
+    if (!state.climbMap) return null;
+    return window.Climb.findNode(state.climbMap.rows, id);
+  }
+  function beginAct(act) {
+    state.climbAct = act;
+    state.climbPath = [];
+    state.climbNode = null;
+    state.climbEventPity = 0;
+    // new map with shifted seed per act
+    state.climbMap = window.Climb.generateAct(state.climbSeed + act * 10007, act);
+    state.climbAvailable = state.climbMap.rows[0].map(function (n) { return n.id; });
+    climbCursor = state.climbAvailable[0] || null;
+    save();
+  }
+  function shopPrice(base) {
+    var p = base;
+    if (hasRelic("shop_coupon")) p = Math.max(1, Math.round(p * 0.85));
+    return p;
+  }
+
+
+  function emptyBag() {
+    return {
+      ball_poke: 5, ball_great: 0, ball_ultra: 0,
+      potion: 2, fullcure: 1,
+      cutcard: 1, hintcard: 1,
+      vit_hp: 0, vit_atk: 0, vit_def: 0, vit_spd: 0,
+      evo_stone: 0
+    };
+  }
 
   function newState(name) {
     return {
@@ -74,9 +214,77 @@
       settings: { sound: true },
       nextUid: 1,
       champion: false,
+      legend: false,
       battlesWon: 0,
-      savedBattle: null
+      gold: CFG.GOLD_START,
+      bag: emptyBag(),
+      savedBattle: null,
+      // v3 climb
+      relics: [],
+      climbKeys: 0,
+      climbSeed: 0,
+      climbAct: 1,
+      climbMap: null,
+      climbPath: [], // visited node ids this act
+      climbAvailable: [], // currently clickable node ids
+      climbNode: null, // current node id (last cleared / standing)
+      climbEventPity: 0, // consecutive ? without fight
+      actsCleared: [],
+      retrainCost: CFG.RETRAIN_BASE_COST || 75,
+      climbMode: true
     };
+  }
+
+  function migrateMon(m) {
+    if (!m.iv) m.iv = { hp: randInt(32), atk: randInt(32), def: randInt(32), spd: randInt(32) };
+    if (!m.ev) m.ev = { hp: 0, atk: 0, def: 0, spd: 0 };
+    if (!m.nature) m.nature = pick(NATURES).id;
+    if (m.status === undefined) m.status = null;
+    if (m.sleepTurns === undefined) m.sleepTurns = 0;
+    // 重新校正 HP 上限（種族值公式）
+    var mh = maxHp(m);
+    if (m.hp == null || m.hp > mh) m.hp = mh;
+    if (m.hp < 0) m.hp = 0;
+    return m;
+  }
+
+  function migrateState(s) {
+    if (!s) return null;
+    var base = newState(s.trainerName);
+    for (var k in base) if (s[k] === undefined) s[k] = base[k];
+    if (!s.bag) s.bag = emptyBag();
+    for (var bk in base.bag) if (s.bag[bk] === undefined) s.bag[bk] = base.bag[bk];
+    if (s.gold == null) s.gold = CFG.GOLD_START;
+    if (s.version < 2) {
+      (s.party || []).forEach(migrateMon);
+      (s.box || []).forEach(migrateMon);
+      if ((s.bag.ball_poke || 0) < 1) s.bag.ball_poke = 1;
+      s.version = 2;
+    } else {
+      (s.party || []).forEach(migrateMon);
+      (s.box || []).forEach(migrateMon);
+    }
+    if (s.version < 3) {
+      if (!s.relics) s.relics = [];
+      if (s.climbKeys == null) s.climbKeys = 0;
+      if (!s.actsCleared) s.actsCleared = [];
+      if (s.champion && s.actsCleared.indexOf(3) < 0) s.actsCleared.push(3);
+      if (s.clearedFloors && s.clearedFloors.indexOf(CFG.FINAL_BOSS_FLOOR) >= 0 && s.actsCleared.indexOf(3) < 0) s.actsCleared.push(3);
+      if (s.clearedFloors && s.clearedFloors.indexOf(CFG.MID_BOSS_FLOOR) >= 0 && s.actsCleared.indexOf(1) < 0) s.actsCleared.push(1);
+      if (!s.climbSeed) s.climbSeed = (Date.now() % 1000000) ^ ((s.battlesWon || 0) * 997);
+      if (s.retrainCost == null) s.retrainCost = CFG.RETRAIN_BASE_COST || 75;
+      if (s.climbMode == null) s.climbMode = true;
+      if (s.climbEventPity == null) s.climbEventPity = 0;
+      if (!s.climbMap) ensureClimbMap(s);
+      s.version = 3;
+    } else {
+      if (!s.climbMap) ensureClimbMap(s);
+    }
+    // 防卡關：沒球就送 1
+    if ((s.bag.ball_poke || 0) + (s.bag.ball_great || 0) + (s.bag.ball_ultra || 0) <= 0) {
+      s.bag.ball_poke = 1;
+    }
+    return s;
   }
 
   function save() {
@@ -84,7 +292,7 @@
     try {
       state.savedBattle = battle && !battle.over ? battle : null;
       localStorage.setItem(CFG.SAVE_KEY, JSON.stringify(state));
-    } catch (e) { /* 無痕模式或空間不足時略過 */ }
+    } catch (e) {}
   }
 
   function load() {
@@ -93,32 +301,125 @@
       if (!raw) return null;
       var s = JSON.parse(raw);
       if (!s || !s.party || !s.party.length) return null;
-      var base = newState(s.trainerName);
-      for (var k in base) if (s[k] === undefined) s[k] = base[k];
-      return s;
+      return migrateState(s);
     } catch (e) { return null; }
   }
 
   function hasSave() { return !!load(); }
 
-  /* ======================= 精靈資料 ======================= */
+  /* ======================= 培育：種族值／IV／EV／性格 ======================= */
+  function rollIV() { return { hp: randInt(32), atk: randInt(32), def: randInt(32), spd: randInt(32) }; }
+  function emptyEV() { return { hp: 0, atk: 0, def: 0, spd: 0 }; }
+
+  function natureMod(mon, stat) {
+    var n = natureById(mon.nature);
+    if (n.up === stat) return 1.1;
+    if (n.down === stat) return 0.9;
+    return 1.0;
+  }
+
+  // 寶可夢風格公式（Lv 約 3–20 時數字對小朋友友善）
+  function calcStat(mon, stat) {
+    var sp = SPECIES[mon.sid];
+    var base = (sp.base && sp.base[stat]) || 40;
+    var iv = (mon.iv && mon.iv[stat]) || 0;
+    var ev = (mon.ev && mon.ev[stat]) || 0;
+    var lv = mon.level || 5;
+    if (stat === "hp") {
+      var hp = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100) + lv + 10;
+      if (typeof hasRelic === "function" && hasRelic("star_scale") && mon && !mon._enemy) hp = Math.max(1, Math.floor(hp * 1.08));
+      return hp;
+    }
+    var raw = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100) + 5;
+    var v = Math.max(1, Math.floor(raw * natureMod(mon, stat)));
+    if (typeof hasRelic === "function" && hasRelic("star_scale") && mon && !mon._enemy) v = Math.max(1, Math.floor(v * 1.08));
+    return v;
+  }
+
+  function maxHp(mon) { return calcStat(mon, "hp"); }
+  function atkOf(mon) { return calcStat(mon, "atk"); }
+  function defOf(mon) { return calcStat(mon, "def"); }
+  function spdOf(mon) { return calcStat(mon, "spd"); }
+
+  function stageMult(stage) {
+    stage = clamp(stage || 0, -6, 6);
+    if (stage >= 0) return (2 + stage) / 2;
+    return 2 / (2 - stage);
+  }
+
+  function battleAtk(mon, stages, isEnemy) {
+    var st = stages || { atk: 0, def: 0, spd: 0 };
+    var v = atkOf(mon) * stageMult(st.atk);
+    if (mon.status === "burn") v *= CFG.BURN_ATK_MULT;
+    return v;
+  }
+  function battleDef(mon, stages) {
+    var st = stages || { atk: 0, def: 0, spd: 0 };
+    return defOf(mon) * stageMult(st.def);
+  }
+  function battleSpd(mon, stages) {
+    var st = stages || { atk: 0, def: 0, spd: 0 };
+    var v = spdOf(mon) * stageMult(st.spd);
+    if (mon.status === "para") v *= CFG.PARA_SPEED_MULT;
+    return v;
+  }
+
+  function ivTotal(mon) {
+    return (mon.iv.hp + mon.iv.atk + mon.iv.def + mon.iv.spd);
+  }
+  function talentLabel(mon) {
+    var vcount = 0;
+    ["hp", "atk", "def", "spd"].forEach(function (k) { if (mon.iv[k] === 31) vcount++; });
+    if (vcount >= 4) return vcount + "V 天才！";
+    if (vcount >= 2) return vcount + "V 優秀";
+    if (ivTotal(mon) >= 90) return "優秀";
+    if (ivTotal(mon) >= 60) return "不錯";
+    return "普通";
+  }
+  function formatIV(v) {
+    return v === 31 ? '<span class="iv-v">' + v + " V</span>" : String(v);
+  }
+
+  function evTotal(mon) {
+    return (mon.ev.hp || 0) + (mon.ev.atk || 0) + (mon.ev.def || 0) + (mon.ev.spd || 0);
+  }
+  function grantEV(mon, yieldMap) {
+    if (!yieldMap) return;
+    Object.keys(yieldMap).forEach(function (stat) {
+      var add = yieldMap[stat];
+      var roomStat = CFG.EV_STAT_CAP - (mon.ev[stat] || 0);
+      var roomTotal = CFG.EV_TOTAL_CAP - evTotal(mon);
+      var n = Math.min(add, roomStat, roomTotal);
+      if (n > 0) mon.ev[stat] = (mon.ev[stat] || 0) + n;
+    });
+  }
+  function applyVitamin(mon, stat) {
+    var roomStat = CFG.EV_STAT_CAP - (mon.ev[stat] || 0);
+    var roomTotal = CFG.EV_TOTAL_CAP - evTotal(mon);
+    var n = Math.min(CFG.EV_VITAMIN, roomStat, roomTotal);
+    if (n <= 0) return 0;
+    mon.ev[stat] = (mon.ev[stat] || 0) + n;
+    // HP 可能上升：按比例補血
+    var ratio = mon.hp / Math.max(1, maxHp(mon));
+    // recalc after EV
+    mon.hp = Math.min(maxHp(mon), Math.max(1, Math.round(maxHp(mon) * ratio)));
+    return n;
+  }
+
   function makeMon(sid, level) {
-    var mon = { uid: state.nextUid++, sid: sid, level: level || 5, hp: 1 };
+    var mon = {
+      uid: state.nextUid++,
+      sid: sid,
+      level: level || 5,
+      iv: rollIV(),
+      ev: emptyEV(),
+      nature: pick(NATURES).id,
+      status: null,
+      sleepTurns: 0,
+      hp: 1
+    };
     mon.hp = maxHp(mon);
     return mon;
-  }
-  function maxHp(mon) {
-    var sp = SPECIES[mon.sid];
-    var base = sp.line === "boss" ? 40 : 24;
-    return Math.round(base + mon.level * 3 + sp.stage * 6);
-  }
-  function atkOf(mon) {
-    var sp = SPECIES[mon.sid];
-    return 7 + mon.level * 0.9 + sp.stage * 2.5 + (sp.line === "boss" ? 3 : 0);
-  }
-  function defOf(mon) {
-    var sp = SPECIES[mon.sid];
-    return 5 + mon.level * 0.5 + sp.stage * 1.5;
   }
 
   function allOwned() { return state.party.concat(state.box); }
@@ -131,12 +432,26 @@
     return "box";
   }
 
-  /* ======================= 屬性相剋 ======================= */
-  // 回傳 { mult, label }
-  function effectiveness(attEl, defEl) {
-    if (D.ELEMENT_BEATS[attEl] === defEl) return { mult: CFG.TYPE_MULTIPLIER.SUPER, label: "效果絕佳！" };
-    if (D.ELEMENT_BEATS[defEl] === attEl) return { mult: CFG.TYPE_MULTIPLIER.NOT_VERY, label: "效果不太好……" };
-    return { mult: CFG.TYPE_MULTIPLIER.NORMAL, label: "" };
+  /* ======================= 屬性相剋（支援複合）======================= */
+  function typePairMult(attEl, defEl) {
+    var extra = D.ELEMENT_BEATS_EXTRA || {};
+    if (D.ELEMENT_BEATS[attEl] === defEl || extra[attEl] === defEl) return CFG.TYPE_MULTIPLIER.SUPER;
+    if (D.ELEMENT_BEATS[defEl] === attEl || extra[defEl] === attEl) return CFG.TYPE_MULTIPLIER.NOT_VERY;
+    return CFG.TYPE_MULTIPLIER.NORMAL;
+  }
+  function effectiveness(attEl, defTypes) {
+    var types = Array.isArray(defTypes) ? defTypes : [defTypes];
+    var mult = 1;
+    types.forEach(function (t) { mult *= typePairMult(attEl, t); });
+    var label = "";
+    if (mult >= 4) label = "超級絕佳！";
+    else if (mult > 1) label = "效果絕佳！";
+    else if (mult <= 0.25) label = "幾乎無效……";
+    else if (mult < 1) label = "效果不太好……";
+    return { mult: mult, label: label };
+  }
+  function hasSTAB(mon, attEl) {
+    return typesOf(mon).indexOf(attEl) >= 0;
   }
 
   /* ======================= 進化 ======================= */
@@ -151,11 +466,11 @@
   function evoProgress(mon) {
     var sp = SPECIES[mon.sid];
     var count = state.subjectCorrect[sp.subject] || 0;
-    if (!sp.evolvesTo) return { text: sp.line === "boss" ? "" : "已是最終階段", pct: 100, count: count };
+    if (!sp.evolvesTo) return { text: sp.line === "boss" ? "" : "已是最終階段", pct: 100, count: count, need: count };
     var need = sp.stage === 1 ? CFG.EVOLUTION.STAGE2 : CFG.EVOLUTION.STAGE3;
     var from = sp.stage === 1 ? 0 : CFG.EVOLUTION.STAGE2;
     var pct = clamp((count - from) / (need - from), 0, 1) * 100;
-    return { text: SUBJECTS[sp.subject].name + "答對 " + count + "／" + need + " 題進化", pct: pct, count: count };
+    return { text: SUBJECTS[sp.subject].name + "答對 " + count + "／" + need + " 題進化", pct: pct, count: count, need: need };
   }
 
   var evoQueue = [];
@@ -165,7 +480,7 @@
       var to = evoTarget(mon);
       while (to && guard++ < 3) {
         var fromSid = mon.sid;
-        var ratio = mon.hp / maxHp(mon);
+        var ratio = mon.hp / Math.max(1, maxHp(mon));
         mon.sid = to;
         mon.hp = Math.max(1, Math.round(maxHp(mon) * Math.max(ratio, 0.5)));
         state.dexSeen[to] = true;
@@ -209,8 +524,25 @@
     for (var i = 0; i < D.FLOORS.length; i++) if (D.FLOORS[i].floor === floor) return D.FLOORS[i].tier;
     return 1;
   }
+  function floorInfo(floor) {
+    for (var i = 0; i < D.FLOORS.length; i++) if (D.FLOORS[i].floor === floor) return D.FLOORS[i];
+    // climb synthetic floor
+    if (battle && battle.climbNodeId) {
+      var node = findClimbNode(battle.climbNodeId);
+      var diff = node ? window.Climb.difficultyFor(state.climbAct, node.row, node.type || battle.climbType) : null;
+      return {
+        floor: floor,
+        name: (window.Climb.actMeta(state.climbAct).name) + (node ? ("・R" + (node.row + 1)) : ""),
+        tier: (diff && diff.tier) || battle.tier || 1,
+        level: (diff && diff.level) || 5,
+        waves: battle.waves ? battle.waves.length : 1,
+        boss: battle.boss ? (state.climbMap && state.climbMap.bossId) : null,
+        pool: []
+      };
+    }
+    return D.FLOORS[0];
+  }
 
-  // 每次出題時隨機排列選項順序，避免正確答案總是在同一個位置
   function shuffleOptions(q) {
     var idx = [0, 1, 2, 3];
     for (var i = idx.length - 1; i > 0; i--) {
@@ -236,7 +568,6 @@
     }
     var list = pool(tier, subj, true);
     if (!list.length) {
-      // 該科此難度最近都出過：換其他科目
       var others = D.SUBJECT_ORDER.filter(function (s) { return s !== subj; });
       for (var i = 0; i < others.length && !list.length; i++) {
         var cand = pool(tier, others[i], true);
@@ -261,15 +592,15 @@
     screenEl.innerHTML =
       '<section class="scene title-scene" id="title-scene">' +
       '<div class="title-ground"></div>' +
-      '<p class="title-sub">臺灣國小四年級・五科學習冒險</p>' +
+      '<p class="title-sub">臺灣國小一～六年級・五科學習冒險</p>' +
       '<h1 class="title-logo">學識精靈<br>地下城</h1>' +
       '<div class="title-cast" id="title-cast"></div>' +
       '<div class="title-menu" id="title-menu"></div>' +
       '<p class="title-foot">方向鍵／數字鍵選擇　Enter 確定　進度會自動存檔</p>' +
       "</section>";
     var cast = $("#title-cast");
-    ["m3", "c3", "trainer", "e3", "s3", "o3"].forEach(function (n, i) {
-      cast.appendChild(spriteEl(n, n === "trainer" ? 3 : 3));
+    ["m3", "c3", "trainer", "e3", "s3", "o3"].forEach(function (n) {
+      cast.appendChild(spriteEl(n, 3));
     });
     var menu = $("#title-menu");
     if (saved) {
@@ -288,6 +619,9 @@
           window.SFX.setEnabled(state.settings.sound !== false);
           if (state.savedBattle && !state.savedBattle.over) {
             battle = state.savedBattle;
+            if (!battle.waves) { battle.waves = [battle.enemy]; battle.waveIndex = 0; }
+            if (!battle.pStages) battle.pStages = { atk: 0, def: 0, spd: 0 };
+            if (!battle.eStages) battle.eStages = { atk: 0, def: 0, spd: 0 };
             renderBattle();
             resumeBattle();
           } else {
@@ -307,7 +641,6 @@
     if (first) first.focus();
   }
 
-  /* ======================= 命名 ======================= */
   function renderName() {
     view = "name";
     state = newState();
@@ -338,110 +671,116 @@
     $("#trainer-name").focus();
   }
 
-  /* ======================= 初始精靈 ======================= */
   var chosenStarter = null;
   function renderStarter() {
     view = "starter";
     chosenStarter = null;
     screenEl.innerHTML =
       '<section class="scene panel-scene">' +
-      '<div class="pxbox panel-head"><h2 class="panel-title">' + esc(state.trainerName) + '，選擇你的第一隻夥伴！</h2>' +
-      '<button class="btn btn-small" id="chart-btn">屬性相剋表</button></div>' +
+      '<div class="pxbox panel-head"><h2 class="panel-title">選擇初始精靈</h2></div>' +
       '<div class="pxbox panel-body">' +
+      "<p>五種屬性各一隻，之後還能在地下城收服更多夥伴。選一隻當作你的第一位夥伴吧！</p>" +
       '<div class="starter-grid" id="starter-grid"></div>' +
-      '<div class="pxbox starter-detail" id="starter-detail">點選一隻精靈看看牠的介紹。</div>' +
-      '<div style="text-align:center;margin-top:10px"><button class="btn btn-primary" id="starter-ok" disabled>就決定是你了！</button></div>' +
+      '<p id="starter-desc" style="min-height:48px;font-weight:700"></p>' +
+      '<button class="btn btn-primary" id="starter-ok" disabled>決定這隻！</button>' +
       "</div></section>";
     var grid = $("#starter-grid");
-    D.STARTERS.forEach(function (sid, i) {
+    D.STARTERS.forEach(function (sid) {
       var sp = SPECIES[sid];
       var card = document.createElement("button");
       card.className = "starter-card";
       card.id = "starter-" + sid;
-      card.setAttribute("data-sid", sid);
-      card.innerHTML = '<span class="key" style="font-family:var(--font-pixel);font-size:12px">' + (i + 1) + "</span>";
       card.appendChild(spriteEl(sp.sprite, 3));
       card.insertAdjacentHTML("beforeend",
-        '<span class="s-name">' + sp.name + "</span>" + subjectTag(sp.subject) +
-        '<span class="s-desc">' + esc(sp.desc) + "</span>");
+        "<div><b>" + esc(sp.name) + "</b></div>" + subjectTag(sp.subject) +
+        '<div style="font-size:12px;margin-top:4px">' + esc(sp.archetype) + "</div>");
       card.onclick = function () {
         chosenStarter = sid;
         window.SFX.play("cursor");
         $all(".starter-card").forEach(function (c) { c.classList.remove("selected"); });
         card.classList.add("selected");
-        $("#starter-detail").innerHTML = "<b>" + sp.name + "</b>（" + SUBJECTS[sp.subject].name + "・" + SUBJECTS[sp.subject].elementName + "屬性）：" + esc(sp.desc);
+        $("#starter-desc").textContent = sp.desc;
         $("#starter-ok").disabled = false;
       };
       grid.appendChild(card);
     });
-    $("#chart-btn").onclick = openTypeChart;
     $("#starter-ok").onclick = function () {
       if (!chosenStarter) return;
-      window.SFX.play("caught");
+      window.SFX.play("select");
       var mon = makeMon(chosenStarter, 5);
       state.party.push(mon);
       state.dexSeen[chosenStarter] = true;
       state.dexCaught[chosenStarter] = true;
       save();
-      renderHub("獲得了夥伴「" + SPECIES[chosenStarter].name + "」！前往地下城入口吧。");
+      renderHub("歡迎，訓練家 " + state.trainerName + "！金幣 " + state.gold + "，可以去商店準備道具。");
     };
   }
 
-  /* ======================= 營地 ======================= */
-  var selectedFloor = 1;
+  function goldChip() {
+    return '<span class="gold-chip" id="gold-chip">🪙 ' + state.gold + "</span>";
+  }
+  function updateGoldChip() {
+    var el = document.getElementById("gold-chip");
+    if (el) el.textContent = "🪙 " + state.gold;
+    var bal = document.querySelector(".shop-bal");
+    if (bal) {
+      var tip = hasRelic("shop_coupon") ? ' <span class="tag" style="background:#8a6a20">金幣磁鐵－15%</span>' : "";
+      bal.innerHTML = "目前金幣：" + goldChip() + tip;
+    }
+  }
+
   function renderHub(message) {
     view = "hub";
     battle = null;
-    selectedFloor = clamp(selectedFloor || 1, 1, state.unlockedFloor);
-    if (!renderHub.keepSelection) selectedFloor = state.unlockedFloor;
-    renderHub.keepSelection = false;
+    if (!state.climbMap) ensureClimbMap(state);
+    var map = state.climbMap;
+    var meta = window.Climb.actMeta(state.climbAct);
     var html =
-      '<section class="scene hub-scene" id="hub-scene">' +
+      '<section class="scene hub-scene climb-hub" id="hub-scene">' +
       '<div class="hub-top"><div class="who" id="hub-trainer"></div>' +
       '<span>訓練家 <b>' + esc(state.trainerName) + "</b></span>" +
+      goldChip() +
+      '<span class="key-chip" title="火焰精英鑰匙">🔥' + (state.climbKeys || 0) + "</span>" +
       '<span class="spacer"></span>' +
-      "<span>已解鎖：第 " + state.unlockedFloor + " 層</span>" +
-      (state.champion ? "<span>🏆 地下城征服者</span>" : "") +
+      "<span>" + esc(meta.name) + "</span>" +
+      (state.legend ? "<span>👑 全科大師</span>" : state.champion ? "<span>🏆 塔頂征服者</span>" : "") +
       '<button class="btn btn-small" id="hub-title">標題</button></div>' +
-      '<div class="hub-main">' +
-      '<div class="floors pxbox" style="padding:8px"><h2>知識地下城・選擇樓層</h2><div class="floor-list" id="floor-list"></div></div>' +
+      '<div class="hub-main climb-main">' +
+      '<div class="climb-panel pxbox">' +
+      '<div class="climb-head">' +
+      "<div><h2>知識巨塔・分岔地圖</h2>" +
+      '<div class="climb-boss-banner">本幕頭目：<b>' + esc(meta.bossName) + "</b>（先規劃路線）</div></div>" +
+      '<div class="climb-head-actions">' +
+      '<button class="btn btn-small" id="btn-relics">遺物(' + (state.relics ? state.relics.length : 0) + ")</button>" +
+      '<button class="btn btn-small" id="btn-finale-info">終幕條件</button>' +
+      (finaleUnlockedFor(state) && state.climbAct < 4 ? '<button class="btn btn-primary btn-small" id="btn-enter-finale">進入終幕</button>' : "") +
+      ((state.actsCleared || []).indexOf(state.climbAct) >= 0 && state.climbAct < 3 ? '<button class="btn btn-primary btn-small" id="btn-next-act">下一幕</button>' : "") +
+      ((state.actsCleared || []).indexOf(3) >= 0 && state.climbAct === 3 && !finaleUnlockedFor(state) ? '<span class="hint-inline">終幕尚未解鎖</span>' : "") +
+      "</div></div>" +
+      '<div class="climb-map-wrap" id="climb-map-wrap"><div class="climb-map" id="climb-map"></div></div>' +
+      '<div class="climb-legend">' +
+      Object.keys(window.Climb.NODE_TYPES).map(function (k) {
+        var t = window.Climb.NODE_TYPES[k];
+        return '<span class="leg"><i style="background:' + t.color + '">' + t.icon + "</i>" + t.name + "</span>";
+      }).join("") +
+      "</div></div>" +
       '<div class="camp">' +
       '<div class="pxbox camp-party" id="camp-party"></div>' +
       '<div class="camp-actions">' +
-      '<button class="btn btn-primary enter-btn" id="enter-floor">進入第 ' + selectedFloor + " 層</button>" +
+      '<button class="btn btn-primary enter-btn" id="enter-node">進入選中節點</button>' +
       '<button class="btn" id="btn-rest">休息（全體回復）</button>' +
+      '<button class="btn" id="btn-shop">🪙 商店</button>' +
       '<button class="btn" id="btn-party">隊伍／保管箱</button>' +
       '<button class="btn" id="btn-dex">精靈圖鑑</button>' +
       '<button class="btn" id="btn-notes">錯題筆記</button>' +
       '<button class="btn" id="btn-chart">屬性相剋表</button>' +
+      '<button class="btn" id="btn-mastery">五科進度</button>' +
       '<button class="btn" id="btn-sound">音效：' + (state.settings.sound !== false ? "開" : "關") + "</button>" +
       '<button class="btn btn-danger" id="btn-reset">重新開始</button>' +
       "</div></div></div></section>";
     screenEl.innerHTML = html;
     mountSprite($("#hub-trainer"), "trainer", 1);
-
-    var fl = $("#floor-list");
-    D.FLOORS.forEach(function (f) {
-      var unlocked = f.floor <= state.unlockedFloor;
-      var cleared = state.clearedFloors.indexOf(f.floor) >= 0;
-      var b = document.createElement("button");
-      b.className = "floor-row" + (unlocked ? "" : " locked") + (cleared ? " cleared" : "") + (f.boss ? " boss" : "") + (f.floor === selectedFloor ? " selected" : "");
-      b.disabled = !unlocked;
-      b.id = "floor-" + f.floor;
-      b.innerHTML =
-        '<span class="f-no">B' + f.floor + "F</span>" +
-        "<span>" + f.name + (f.boss ? (f.floor === CFG.FINAL_BOSS_FLOOR ? "・最終頭目" : "・中段頭目") : "") + "</span>" +
-        '<span class="f-state">' + (cleared ? "✔ 已通過" : unlocked ? "" : "🔒") + "</span>" +
-        '<span class="f-tier tier-' + f.tier + '">' + D.TIER_NAMES[f.tier] + "</span>";
-      b.onclick = function () {
-        selectedFloor = f.floor;
-        window.SFX.play("cursor");
-        renderHub.keepSelection = true;
-        renderHub();
-      };
-      fl.appendChild(b);
-    });
-
+    paintClimbMap();
     var cp = $("#camp-party");
     cp.innerHTML = "<b>隊伍</b>";
     state.party.forEach(function (m) {
@@ -452,87 +791,576 @@
       cp.appendChild(d);
     });
     if (state.box.length) cp.insertAdjacentHTML("beforeend", '<span style="font-size:13px">保管箱：' + state.box.length + " 隻</span>");
-
-    $("#enter-floor").onclick = function () { window.SFX.play("start"); startFloor(selectedFloor); };
-    $("#btn-rest").onclick = function () {
-      state.party.concat(state.box).forEach(function (m) { m.hp = maxHp(m); });
-      window.SFX.play("heal");
-      save();
-      toast("大家好好休息，HP 全部回復了！");
-      renderHub.keepSelection = true; renderHub();
+    var camp = $(".camp");
+    if (camp && !$("#five-subject-box")) {
+      var wrap = document.createElement("div");
+      wrap.innerHTML = fiveSubjectProgressHtml();
+      var actions = camp.querySelector(".camp-actions");
+      if (actions) camp.insertBefore(wrap.firstChild, actions);
+      else camp.appendChild(wrap.firstChild);
+    }
+    $("#enter-node").onclick = function () {
+      var id = climbCursor;
+      if (!id || state.climbAvailable.indexOf(id) < 0) { toast("請先在地圖上點選可前往的節點"); return; }
+      window.SFX.play("start");
+      enterClimbNode(id);
     };
+    $("#btn-rest").onclick = function () {
+      var bonus = hasRelic("heal_amulet") ? 0.1 : 0;
+      state.party.concat(state.box).forEach(function (m) {
+        m.hp = maxHp(m); m.status = null; m.sleepTurns = 0;
+        if (bonus) m.hp = maxHp(m); // full already
+      });
+      window.SFX.play("heal"); save();
+      toast("大家好好休息，HP 與異常狀態都回復了！" + (bonus ? "（恢復掛飾）" : ""));
+      renderHub();
+    };
+    $("#btn-shop").onclick = function () { openShop({ fromClimb: false }); };
     $("#btn-party").onclick = openParty;
     $("#btn-dex").onclick = openDex;
     $("#btn-notes").onclick = openNotes;
     $("#btn-chart").onclick = openTypeChart;
+    if ($("#btn-mastery")) $("#btn-mastery").onclick = function () { modal("五科全能進度", fiveSubjectProgressHtml()); };
+    $("#btn-relics").onclick = function () { modal("持有遺物", relicsHtml()); };
+    $("#btn-finale-info").onclick = function () { modal("終幕・全知星龍", finaleUnlockHtml()); };
+    if ($("#btn-enter-finale")) $("#btn-enter-finale").onclick = function () {
+      if (!finaleUnlockedFor(state)) { toast("終幕尚未解鎖"); return; }
+      beginAct(4); renderHub("進入終幕！面對全知星龍！");
+    };
+    if ($("#btn-next-act")) $("#btn-next-act").onclick = function () {
+      var n = state.climbAct + 1;
+      if (n > 3) return;
+      beginAct(n); renderHub("進入" + window.Climb.actMeta(n).name + "！");
+    };
     $("#btn-sound").onclick = function () {
       state.settings.sound = !(state.settings.sound !== false);
       window.SFX.setEnabled(state.settings.sound);
-      window.SFX.play("select");
-      save();
-      renderHub.keepSelection = true; renderHub();
+      save(); renderHub();
     };
     $("#btn-reset").onclick = function () {
-      confirmModal("重新開始？", "所有進度（夥伴、圖鑑、錯題筆記）都會清除，確定嗎？", function () {
+      confirmModal("重新開始？", "所有進度（夥伴、圖鑑、錯題筆記、金幣、爬塔、遺物）都會清除，確定嗎？", function () {
         try { localStorage.removeItem(CFG.SAVE_KEY); } catch (e) {}
-        state = null; battle = null; selectedFloor = 1;
-        renderTitle();
+        state = null; battle = null; renderTitle();
       });
     };
     $("#hub-title").onclick = function () { save(); renderTitle(); };
     if (message) toast(message);
-    save();
   }
 
+  function paintClimbMap() {
+    var wrap = $("#climb-map-wrap");
+    var mapEl = $("#climb-map");
+    if (!wrap || !mapEl || !state.climbMap) return;
+    var map = state.climbMap;
+    var W = 720, rowH = 64, padTop = 28, padBot = 40;
+    var H = padTop + window.Climb.ROWS * rowH + padBot;
+    mapEl.style.width = W + "px";
+    mapEl.style.height = H + "px";
+    mapEl.innerHTML = "";
+    // edges
+    var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "climb-edges");
+    svg.setAttribute("width", W);
+    svg.setAttribute("height", H);
+    function pos(node) {
+      return { x: Math.round(node.x * (W - 80) + 40), y: padTop + node.row * rowH + 20 };
+    }
+    map.rows.forEach(function (row) {
+      row.forEach(function (n) {
+        var a = pos(n);
+        n.next.forEach(function (nid) {
+          var ch = window.Climb.findNode(map.rows, nid);
+          if (!ch) return;
+          var b = pos(ch);
+          var line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+          line.setAttribute("x1", a.x); line.setAttribute("y1", a.y);
+          line.setAttribute("x2", b.x); line.setAttribute("y2", b.y);
+          var visited = state.climbPath.indexOf(n.id) >= 0 && state.climbPath.indexOf(nid) >= 0;
+          var avail = state.climbAvailable.indexOf(nid) >= 0 && (state.climbNode === n.id || (!state.climbNode && n.row === 0));
+          line.setAttribute("class", "climb-edge" + (visited ? " visited" : "") + (avail ? " avail" : ""));
+          svg.appendChild(line);
+        });
+      });
+    });
+    mapEl.appendChild(svg);
+    // nodes
+    map.rows.forEach(function (row) {
+      row.forEach(function (n) {
+        var p = pos(n);
+        var t = window.Climb.NODE_TYPES[n.type] || window.Climb.NODE_TYPES.monster;
+        var btn = document.createElement("button");
+        var visited = state.climbPath.indexOf(n.id) >= 0;
+        var available = state.climbAvailable.indexOf(n.id) >= 0;
+        var selected = climbCursor === n.id;
+        btn.className = "climb-node t-" + n.type +
+          (visited ? " visited" : "") +
+          (available ? " available" : " dim") +
+          (selected ? " selected" : "") +
+          (state.climbNode === n.id ? " here" : "");
+        btn.style.left = (p.x - 22) + "px";
+        btn.style.top = (p.y - 22) + "px";
+        btn.title = t.name + "（第 " + (n.row + 1) + " 列）" + (n.type === "burn_elite" ? "・掉鑰匙・高風險" : "");
+        btn.innerHTML = '<span class="cn-ico">' + t.icon + '</span><span class="cn-row">R' + (n.row + 1) + "</span>";
+        if (n.type === "boss") {
+          btn.innerHTML += '<span class="cn-boss">' + esc(map.bossName) + "</span>";
+        }
+        if (n.type === "burn_elite") btn.innerHTML += '<span class="cn-risk">危</span>';
+        btn.disabled = !available && !visited;
+        if (available) {
+          btn.onclick = function () {
+            climbCursor = n.id;
+            window.SFX.play("cursor");
+            paintClimbMap();
+            var enter = $("#enter-node");
+            if (enter) enter.textContent = "進入：" + t.name;
+          };
+        }
+        mapEl.appendChild(btn);
+      });
+    });
+    // row labels
+    for (var r = 0; r < window.Climb.ROWS; r++) {
+      var lab = document.createElement("div");
+      lab.className = "climb-row-lab";
+      lab.style.top = (padTop + r * rowH) + "px";
+      lab.textContent = (r + 1);
+      mapEl.appendChild(lab);
+    }
+    if (!climbCursor || state.climbAvailable.indexOf(climbCursor) < 0) {
+      climbCursor = state.climbAvailable[0] || null;
+    }
+    var enter = $("#enter-node");
+    if (enter && climbCursor) {
+      var cn = findClimbNode(climbCursor);
+      var tt = cn ? window.Climb.NODE_TYPES[cn.type].name : "節點";
+      enter.textContent = "進入：" + tt;
+    }
+  }
+
+  function enterClimbNode(nodeId) {
+    if (state.climbAvailable.indexOf(nodeId) < 0) return;
+    var node = findClimbNode(nodeId);
+    if (!node) return;
+    if (state.party.every(function (m) { return m.hp <= 0; })) {
+      toast("夥伴們都累壞了，先按「休息」回復吧！");
+      return;
+    }
+    var type = node.type;
+    if (type === "monster" || type === "elite" || type === "burn_elite" || type === "boss") {
+      startClimbBattle(node);
+      return;
+    }
+    if (type === "rest") {
+      if (state.climbPath.indexOf(node.id) < 0) {
+        state.climbPath.push(node.id);
+        state.climbNode = node.id;
+        state.climbAvailable = (node.next || []).slice();
+        climbCursor = state.climbAvailable[0] || null;
+        save();
+      }
+      doClimbRest(node);
+      return;
+    }
+    if (type === "shop") {
+      // 進入即佔點（與尖塔商店相同）；關閉或離開都會留在下一分岔
+      if (state.climbPath.indexOf(node.id) < 0) {
+        state.climbPath.push(node.id);
+        state.climbNode = node.id;
+        state.climbAvailable = (node.next || []).slice();
+        climbCursor = state.climbAvailable[0] || null;
+        save();
+      }
+      openShop({ fromClimb: true, node: node, alreadyMarked: true });
+      return;
+    }
+    if (type === "treasure") { doClimbTreasure(node); return; }
+    if (type === "event") { doClimbEvent(node); return; }
+  }
+
+  function completeClimbNode(node, opts) {
+    opts = opts || {};
+    if (state.climbPath.indexOf(node.id) < 0) state.climbPath.push(node.id);
+    state.climbNode = node.id;
+    state.climbAvailable = (node.next || []).slice();
+    climbCursor = state.climbAvailable[0] || null;
+    // Boss clear → act clear
+    if (node.type === "boss") {
+      if (state.actsCleared.indexOf(state.climbAct) < 0) state.actsCleared.push(state.climbAct);
+      if (state.climbAct === 1 && state.unlockedFloor < 5) state.unlockedFloor = Math.max(state.unlockedFloor, 5);
+      if (state.climbAct === 3) {
+        state.champion = true;
+        if (state.clearedFloors.indexOf(CFG.FINAL_BOSS_FLOOR) < 0) state.clearedFloors.push(CFG.FINAL_BOSS_FLOOR);
+        state.unlockedFloor = Math.max(state.unlockedFloor, CFG.TOTAL_FLOORS);
+      }
+      if (state.climbAct === 4) {
+        state.legend = true;
+        if (state.clearedFloors.indexOf(CFG.HIDDEN_BOSS_FLOOR) < 0) state.clearedFloors.push(CFG.HIDDEN_BOSS_FLOOR);
+      }
+      // also mark synthetic floor clears for compatibility
+      if (state.climbAct === 1 && state.clearedFloors.indexOf(CFG.MID_BOSS_FLOOR) < 0) state.clearedFloors.push(CFG.MID_BOSS_FLOOR);
+    }
+    save();
+    if (opts.stay) return;
+    renderHub(opts.message || null);
+  }
+
+  function startClimbBattle(node) {
+    var diff = window.Climb.difficultyFor(state.climbAct, node.row, node.type);
+    var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
+    var waves = [];
+    var count = diff.waves || 1;
+    var bossId = state.climbMap.bossId;
+    for (var i = 0; i < count; i++) {
+      var sid;
+      if (diff.boss && i === count - 1) sid = bossId;
+      else {
+        sid = pool[randInt(pool.length)];
+        var tries = 0;
+        while (tries < 6 && waves.length && waves[waves.length - 1].sid === sid && pool.length > 1) {
+          sid = pool[randInt(pool.length)]; tries++;
+        }
+      }
+      var lv = diff.level + (i > 0 && !diff.boss ? Math.floor(i / 2) : 0);
+      if (diff.boss && i === count - 1) lv = diff.level;
+      if (node.type === "burn_elite") lv += 1;
+      var enemy = makeEnemy(sid, lv);
+      if (node.type === "burn_elite") {
+        enemy.iv.hp = Math.min(31, (enemy.iv.hp || 0) + 10);
+        enemy.iv.atk = Math.min(31, (enemy.iv.atk || 0) + 6);
+        enemy.iv.def = Math.min(31, (enemy.iv.def || 0) + 4);
+        enemy.hp = maxHp(enemy);
+        enemy._burnElite = true;
+      }
+      if (node.type === "elite" || node.type === "burn_elite") enemy._elite = true;
+      waves.push(enemy);
+      state.dexSeen[sid] = true;
+    }
+    var first = 0;
+    for (var i = 0; i < state.party.length; i++) if (state.party[i].hp > 0) { first = i; break; }
+    // synthetic floor number for UI/compat: act*20 + row
+    var synthFloor = (state.climbAct - 1) * 20 + (node.row + 1);
+    battle = {
+      floor: synthFloor,
+      climbNodeId: node.id,
+      climbType: node.type,
+      tier: diff.tier,
+      boss: !!diff.boss,
+      waves: waves,
+      waveIndex: 0,
+      enemy: waves[0],
+      active: first,
+      phase: "intro",
+      action: null,
+      tactic: null,
+      question: null,
+      attempt: 1,
+      wrongChoices: [],
+      cutUsed: false,
+      hintUsed: false,
+      shield: hasRelic("iron_mirror") ? 0.25 : 0,
+      focus: 0,
+      pStages: { atk: 0, def: 0, spd: 0 },
+      eStages: { atk: 0, def: 0, spd: 0 },
+      protect: false,
+      goldEarned: 0,
+      firstTryBonus: 0,
+      over: false,
+      stats: { correct: 0, wrong: 0 },
+      log: "",
+      secondWindUsed: false,
+      subjectProc: {}
+    };
+    renderBattle();
+    var label = window.Climb.NODE_TYPES[node.type].name;
+    var intro = metaActLine() + "「" + label + "」——" +
+      (battle.waves.length > 1
+        ? ("連續戰鬥 " + battle.waves.length + " 隻！第 1 隻是 " + SPECIES[battle.enemy.sid].name + "！")
+        : ((battle.boss ? "頭目 " : "野生的 ") + SPECIES[battle.enemy.sid].name + " 出現了！"));
+    if (node.type === "burn_elite") intro += "（火焰強化・高風險，勝利可獲鑰匙🔥）";
+    say(intro, function () {
+      if (hasRelic("iron_mirror")) {
+        say("堅韌護心鏡發動！暫時減傷！", function () {
+          say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+        });
+      } else {
+        say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+      }
+    });
+  }
+
+  function metaActLine() {
+    var m = window.Climb.actMeta(state.climbAct);
+    return m.name + " R" + ((findClimbNode(battle.climbNodeId) || { row: 0 }).row + 1);
+  }
+
+  function doClimbRest(node) {
+    var body = '<p>休息處：選擇一項。</p>' +
+      '<div class="rest-choices">' +
+      '<button class="btn btn-primary" id="rest-heal">睡覺回復（全體 HP／異常）</button>' +
+      '<button class="btn" id="rest-upgrade">鍛造強化（選一隻夥伴能力小幅提升）</button>' +
+      "</div>";
+    var bd = modal("🏕 休息處", body);
+    $("#rest-heal", bd).onclick = function () {
+      closeModal();
+      state.party.concat(state.box).forEach(function (m) {
+        var mh = maxHp(m);
+        var ratio = hasRelic("heal_amulet") ? 1 : 1;
+        m.hp = mh; m.status = null; m.sleepTurns = 0;
+      });
+      window.SFX.play("heal");
+      renderHub("好好睡了一覺，精神百倍！");
+    };
+    $("#rest-upgrade", bd).onclick = function () {
+      closeModal();
+      openRestUpgrade(node);
+    };
+  }
+
+  function openRestUpgrade(node) {
+    var body = '<p>選擇一隻出戰隊伍夥伴：永久小幅強化（HP／攻擊／防禦／速度隨機 +IV 或努力值）。</p><div id="rest-up-list"></div>';
+    var bd = modal("鍛造強化", body, "", function (box) {
+      var list = $("#rest-up-list", box);
+      state.party.forEach(function (m, i) {
+        var b = document.createElement("button");
+        b.className = "btn";
+        b.appendChild(spriteEl(SPECIES[m.sid].sprite, 2));
+        b.insertAdjacentHTML("beforeend", " " + esc(SPECIES[m.sid].name) + " Lv" + m.level);
+        b.onclick = function () {
+          var stats = ["hp", "atk", "def", "spd"];
+          var st = pick(stats);
+          if (randInt(2) === 0) {
+            m.iv[st] = Math.min(31, (m.iv[st] || 0) + 2);
+            toast(SPECIES[m.sid].name + " 的個體值（" + st.toUpperCase() + "）提升了！");
+          } else {
+            grantEV(m, (function () { var o = {}; o[st] = 12; return o; })());
+            toast(SPECIES[m.sid].name + " 的努力值（" + st.toUpperCase() + "）提升了！");
+          }
+          var ratio = m.hp / maxHp(m);
+          m.hp = Math.max(1, Math.round(maxHp(m) * Math.min(1, ratio + 0.15)));
+          closeModal();
+          window.SFX.play("win");
+          renderHub("鍛造完成！");
+        };
+        list.appendChild(b);
+      });
+    });
+  }
+
+  function doClimbTreasure(node) {
+    var rng = window.Climb.mulberry32((state.climbSeed || 1) ^ (node.row * 999 + state.climbAct * 77 + state.climbPath.length));
+    var gold = 40 + Math.floor(rng() * 50) + state.climbAct * 15;
+    state.gold += gold;
+    var rid = window.Climb.randomRelicId(rng, state.relics);
+    grantRelic(rid, true);
+    var r = window.Climb.relicById(rid);
+    window.SFX.play("win");
+    completeClimbNode(node, {
+      message: "寶箱！🪙 +" + gold + (r ? ("，遺物「" + r.icon + r.name + "」") : "")
+    });
+  }
+
+  function doClimbEvent(node) {
+    var pity = state.climbEventPity || 0;
+    var fightChance = Math.min(0.75, 0.22 + pity * 0.18);
+    if (hasRelic("lucky_clover")) fightChance *= 0.7;
+    var roll = Math.random();
+    var kind;
+    if (roll < fightChance) kind = "fight";
+    else if (roll < fightChance + 0.22) kind = "treasure";
+    else if (roll < fightChance + 0.40) kind = "shop";
+    else kind = "boon";
+
+    if (kind === "fight") {
+      state.climbEventPity = 0;
+      // convert to monster fight
+      var fake = { id: node.id, row: node.row, col: node.col, type: "monster", next: node.next };
+      toast("問號變成戰鬥了！");
+      startClimbBattle(fake);
+      // after battle completeClimbNode uses climbNodeId - need to set
+      return;
+    }
+    state.climbEventPity = pity + 1;
+    if (kind === "treasure") { doClimbTreasure(node); return; }
+    if (kind === "shop") { openShop({ fromClimb: true, node: node }); return; }
+    // boon
+    var options = [
+      { t: "發現補品，全體回復 35% HP", fn: function () {
+        state.party.forEach(function (m) { m.hp = Math.min(maxHp(m), m.hp + Math.round(maxHp(m) * 0.35)); });
+      }},
+      { t: "拾獲金幣", fn: function () { var g = 30 + state.climbAct * 20; state.gold += g; toast("🪙 +" + g); } },
+      { t: "獲得一張刪去卡", fn: function () { state.bag.cutcard = (state.bag.cutcard || 0) + 1; } },
+      { t: "獲得提示卡", fn: function () { state.bag.hintcard = (state.bag.hintcard || 0) + 1; } }
+    ];
+    if (hasRelic("lucky_clover") && Math.random() < 0.35) {
+      options.push({ t: "幸運四葉草共鳴：額外遺物！", fn: function () {
+        var rid = window.Climb.randomRelicId(null, state.relics);
+        grantRelic(rid);
+      }});
+    }
+    var pickEv = pick(options);
+    var body = "<p>野外事件：</p><p><b>" + esc(pickEv.t) + "</b></p>";
+    var bd = modal("❓ 問號事件", body, '<button class="btn btn-primary" id="ev-ok">好</button>');
+    $("#ev-ok", bd).onclick = function () {
+      closeModal();
+      pickEv.fn();
+      window.SFX.play("select");
+      completeClimbNode(node, { message: pickEv.t });
+    };
+  }
+
+
   function toast(msg) {
-    var old = $(".toast");
-    if (old) old.remove();
     var t = document.createElement("div");
-    t.className = "toast";
-    t.id = "toast";
-    t.textContent = msg;
+    t.className = "toast"; t.textContent = msg;
     screenEl.appendChild(t);
     setTimeout(function () { if (t.parentNode) t.remove(); }, 2800);
   }
 
-  /* ======================= 彈窗共用 ======================= */
   function modal(title, bodyHtml, footHtml, onMount) {
     closeModal();
     var bd = document.createElement("div");
-    bd.className = "modal-backdrop";
-    bd.id = "modal";
-    bd.innerHTML =
-      '<div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">' +
-      '<div class="modal-head"><h2>' + title + '</h2><button class="btn btn-small" id="modal-close">關閉 ✕</button></div>' +
+    bd.className = "modal-backdrop"; bd.id = "modal";
+    bd.innerHTML = '<div class="modal" role="dialog" aria-modal="true">' +
+      '<div class="modal-head"><h2>' + title + '</h2><button class="btn btn-small" id="modal-close">關閉</button></div>' +
       '<div class="modal-body">' + bodyHtml + "</div>" +
-      (footHtml ? '<div class="modal-foot">' + footHtml + "</div>" : "") +
-      "</div>";
+      (footHtml ? '<div class="modal-foot">' + footHtml + "</div>" : "") + "</div>";
     screenEl.appendChild(bd);
     $("#modal-close", bd).onclick = function () { window.SFX.play("cursor"); closeModal(); };
     if (onMount) onMount(bd);
     return bd;
   }
   function closeModal() { var m = $("#modal"); if (m) m.remove(); }
-
   function confirmModal(title, text, onYes) {
-    var bd = modal(title, "<p style='font-size:18px'>" + text + "</p>",
+    var bd = modal(title, "<p>" + text + "</p>",
       '<button class="btn" id="confirm-no">取消</button><button class="btn btn-danger" id="confirm-yes">確定</button>');
     $("#confirm-no", bd).onclick = closeModal;
     $("#confirm-yes", bd).onclick = function () { closeModal(); onYes(); };
   }
 
+  /* ======================= 商店 ======================= */
+  function openShop(opts) {
+    opts = opts || {};
+    state._shopCtx = opts;
+    var foot = opts.fromClimb
+      ? '<button class="btn" id="shop-leave">離開商店（繼續前進）</button>'
+      : "";
+    var body = '<div class="shop-bal">目前金幣：' + goldChip() +
+      (hasRelic("shop_coupon") ? ' <span class="tag" style="background:#8a6a20">金幣磁鐵－15%</span>' : "") +
+      '</div><div class="shop-grid" id="shop-grid"></div>';
+    var bd = modal("🪙 商店", body, foot, function () {
+      renderShopItems(bd);
+      if ($("#shop-leave", bd)) {
+        $("#shop-leave", bd).onclick = function () {
+          closeModal();
+          state._shopCtx = null;
+          renderHub("離開商店");
+        };
+      }
+    });
+  }
+
+  function renderShopItems(bd) {
+    var grid = $("#shop-grid", bd);
+    grid.innerHTML = "";
+    D.SHOP.forEach(function (it) {
+      var owned = it.cat === "service" ? "—" : (state.bag[it.id] || 0);
+      var price = it.id === "retrain" ? (state.retrainCost || it.price) : shopPrice(it.price);
+      var row = document.createElement("div");
+      row.className = "shop-item";
+      row.innerHTML =
+        '<div class="si-name">' + esc(it.name) + (it.cat === "service" ? "" : ("（持有 " + owned + "）")) + "</div>" +
+        '<div class="si-price">🪙 ' + price + "</div>" +
+        '<div class="si-desc">' + esc(it.desc) + "</div>" +
+        '<button class="btn btn-small" data-buy="' + it.id + '"' + (state.gold < price ? " disabled" : "") + ">購買</button>";
+      grid.appendChild(row);
+    });
+    $all("[data-buy]", bd).forEach(function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute("data-buy");
+        var it = D.SHOP.filter(function (x) { return x.id === id; })[0];
+        if (!it) return;
+        var price = it.id === "retrain" ? (state.retrainCost || it.price) : shopPrice(it.price);
+        if (state.gold < price) return;
+        if (it.cat === "service" && it.id === "retrain") {
+          pickPartyMon("選擇要再訓練的夥伴（重置努力值＋重抽性格）", function (mon) {
+            mon.ev = emptyEV();
+            mon.nature = pick(NATURES).id;
+            var ratio = mon.hp / maxHp(mon);
+            mon.hp = Math.max(1, Math.round(maxHp(mon) * ratio));
+            state.gold -= price;
+            state.retrainCost = (state.retrainCost || CFG.RETRAIN_BASE_COST || 75) + (CFG.RETRAIN_COST_STEP || 25);
+            window.SFX.play("select");
+            toast(SPECIES[mon.sid].name + " 完成再訓練！性格：" + natureById(mon.nature).name);
+            save(); renderShopItems(bd); updateGoldChip();
+          });
+          return;
+        }
+        if (it.cat === "ev") {
+          pickPartyMon("選擇要使用「" + it.name + "」的夥伴", function (mon) {
+            var n = applyVitamin(mon, it.stat);
+            if (n <= 0) { toast("這隻的努力值已達上限！"); return; }
+            state.gold -= price;
+            window.SFX.play("select");
+            toast(SPECIES[mon.sid].name + " 的努力值 +" + n + "！");
+            save(); renderShopItems(bd); updateGoldChip();
+          });
+          return;
+        }
+        if (it.cat === "evo") {
+          pickPartyMon("選擇要使用進化結晶的夥伴", function (mon) {
+            var sp = SPECIES[mon.sid];
+            if (!sp.evolvesTo) { toast("這隻已是最終階段！"); return; }
+            state.subjectCorrect[sp.subject] = (state.subjectCorrect[sp.subject] || 0) + (CFG.EVO_STONE_PROGRESS || 5);
+            state.gold -= price;
+            window.SFX.play("select");
+            checkEvolutions();
+            toast("進化進度提升！");
+            save(); renderShopItems(bd); updateGoldChip();
+          });
+          return;
+        }
+        state.gold -= price;
+        state.bag[it.id] = (state.bag[it.id] || 0) + 1;
+        window.SFX.play("select");
+        toast("買到「" + it.name + "」！");
+        save(); renderShopItems(bd); updateGoldChip();
+      };
+    });
+  }
+
+  function pickPartyMon(title, onPick) {
+    var body = '<div class="mon-list" id="pick-list"></div>';
+    var bd = modal(title, body, '<button class="btn" id="pick-cancel">取消</button>', function () {
+      var list = $("#pick-list", bd);
+      state.party.concat(state.box).forEach(function (m) {
+        var b = document.createElement("button");
+        b.className = "mon-card";
+        b.innerHTML = monCardHtml(m);
+        b.onclick = function () { closeModal(); onPick(m); };
+        list.appendChild(b);
+      });
+      fillSprites(list);
+      $("#pick-cancel", bd).onclick = closeModal;
+    });
+  }
+
+  /* ======================= 隊伍／圖鑑／筆記／相剋表 ======================= */
   function monCardHtml(m, extra) {
     var sp = SPECIES[m.sid];
     var ep = evoProgress(m);
     var mh = maxHp(m);
     return '<div class="m-sprite" data-sprite-name="' + sp.sprite + '"></div>' +
-      '<div><div class="m-name">' + esc(sp.name) + ' <span style="font-family:var(--font-pixel);font-weight:400">Lv' + m.level + "</span> " + subjectTag(sp.subject) + "</div>" +
-      '<div class="m-sub">HP ' + m.hp + "／" + mh + (m.hp <= 0 ? "（失去戰鬥能力）" : "") + "</div>" +
+      '<div><div class="m-name">' + esc(sp.name) + ' <span style="font-family:var(--font-pixel);font-weight:400">Lv' + m.level + "</span> " + typeBadgesHtml(m.sid) + "</div>" +
+      '<div class="m-sub">HP ' + m.hp + "／" + mh + (m.hp <= 0 ? "（失去戰鬥能力）" : "") +
+      (m.status ? "・" + statusName(m.status) : "") + "</div>" +
       '<div class="bar' + hpClass(m.hp / mh) + '"><i style="width:' + (m.hp / mh * 100) + '%"></i></div>' +
       (sp.line !== "boss" ? '<div class="evo-line">' + ep.text + '</div><div class="evo-bar"><i style="width:' + ep.pct + '%"></i></div>' : "") +
       (extra || "") + "</div>";
   }
   function hpClass(r) { return r <= 0.2 ? " low" : r <= 0.5 ? " mid" : ""; }
+  function statusName(st) {
+    return { burn: "灼傷", para: "麻痺", poison: "中毒", sleep: "睡眠" }[st] || st;
+  }
   function fillSprites(root) {
     $all("[data-sprite-name]", root).forEach(function (el) {
       var n = el.getAttribute("data-sprite-name");
@@ -541,7 +1369,7 @@
     });
   }
 
-  var partySelected = null; // { where: 'party'|'box', index }
+  var partySelected = null;
   function openParty() {
     var body = '<div class="section-label">隊伍（' + state.party.length + "／" + CFG.PARTY_MAX + "）　點選一隻夥伴，再選擇要做的事</div>" +
       '<div class="mon-list" id="party-list"></div>' +
@@ -556,8 +1384,6 @@
       list.forEach(function (m, i) {
         var b = document.createElement("button");
         b.className = "mon-card" + (partySelected && partySelected.where === where && partySelected.index === i ? " active" : "") + (m.hp <= 0 ? " fainted-card" : "");
-        b.setAttribute("data-where", where);
-        b.setAttribute("data-index", i);
         b.innerHTML = monCardHtml(m, where === "party" && i === 0 ? '<div class="m-sub">★ 目前排第一位（戰鬥先發）</div>' : "");
         b.onclick = function () {
           partySelected = { where: where, index: i };
@@ -577,6 +1403,9 @@
       if (partySelected.index >= list.length) { partySelected = null; return; }
       var m = list[partySelected.index];
       var name = SPECIES[m.sid].name;
+      act.appendChild(actionBtn("查看詳細（種族值／天賦／努力值）", function () {
+        closeModal(); openMonDetail(m);
+      }));
       if (partySelected.where === "party") {
         if (partySelected.index > 0) act.appendChild(actionBtn("排到第一位（先發）", function () {
           state.party.splice(partySelected.index, 1); state.party.unshift(m); partySelected.index = 0;
@@ -600,12 +1429,40 @@
       b.className = "btn btn-small " + (cls || "");
       b.textContent = label;
       b.disabled = !!disabled;
-      b.onclick = function () { fn(); window.SFX.play("select"); save(); renderPartyLists(bd); refreshHubParty(); };
+      b.onclick = function () { fn(); window.SFX.play("select"); save(); if ($("#modal")) renderPartyLists($("#modal")); refreshHubParty(); };
       return b;
     }
   }
   function refreshHubParty() {
     if (view === "hub") { renderHub.keepSelection = true; var sel = partySelected; renderHub(); openParty(); partySelected = sel; if (partySelected) renderPartyLists($("#modal")); }
+  }
+
+  function openMonDetail(m) {
+    var sp = SPECIES[m.sid];
+    var n = natureById(m.nature);
+    var body =
+      '<div class="detail-grid">' +
+      '<div id="detail-sprite"></div>' +
+      '<div class="detail-stats">' +
+      "<h3 style='margin:0 0 4px'>" + esc(sp.name) + " Lv" + m.level +
+      ' <span class="talent-badge">' + talentLabel(m) + "</span></h3>" +
+      typeBadgesHtml(m.sid) +
+      "<p style='margin:4px 0;font-size:13px'>" + esc(sp.desc) + "</p>" +
+      "<p><b>定位：</b>" + esc(sp.archetype || "") + "　<b>性格：</b>" + esc(n.name) + "（" + natureHint(n) + "）</p>" +
+      "<table><tr><th></th><th>種族值</th><th>天賦 IV</th><th>努力 EV</th><th>實際</th></tr>" +
+      ["hp", "atk", "def", "spd"].map(function (st) {
+        var labels = { hp: "HP", atk: "攻擊", def: "防禦", spd: "速度" };
+        return "<tr><th>" + labels[st] + "</th><td>" + sp.base[st] + "</td><td>" + formatIV(m.iv[st]) +
+          "</td><td>" + (m.ev[st] || 0) + "/" + CFG.EV_STAT_CAP + "</td><td><b>" + calcStat(m, st) + "</b></td></tr>";
+      }).join("") +
+      "</table>" +
+      "<p style='font-size:13px;margin-top:6px'>努力值合計 " + evTotal(m) + "／" + CFG.EV_TOTAL_CAP +
+      "　｜　" + evoProgress(m).text + "</p>" +
+      "</div></div>";
+    var bd = modal("精靈詳細", body, '<button class="btn" id="detail-back">返回隊伍</button>', function () {
+      mountSprite($("#detail-sprite", bd), sp.sprite, 4);
+      $("#detail-back", bd).onclick = function () { closeModal(); openParty(); };
+    });
   }
 
   function openDex() {
@@ -617,93 +1474,121 @@
         var caught = state.dexCaught[id];
         var seen = state.dexSeen[id];
         var no = ("00" + (i + 1)).slice(-3);
-        if (!seen) return '<div class="dex-cell unknown"><span>No.' + no + '</span><div style="font-size:36px;margin:14px 0">？</div><span>？？？</span></div>';
-        return '<div class="dex-cell' + (caught ? "" : " unknown") + '"><span>No.' + no + " " + (caught ? "●" : "○ 見過") + '</span>' +
-          '<div data-sprite-name="' + sp.sprite + '" data-scale="2"></div><span>' + esc(sp.name) + "</span>" + subjectTag(sp.subject) +
-          (caught ? '<span style="font-weight:400;font-size:12px;margin-top:3px">' + esc(sp.desc) + "</span>" : "") + "</div>";
+        if (!seen) return '<div class="dex-cell unknown"><div>#' + no + '</div><div>？？？</div></div>';
+        return '<div class="dex-cell"><div>#' + no + "</div><div class='m-sprite' data-sprite-name='" + sp.sprite + "' data-scale='2'></div><div>" +
+          (caught ? esc(sp.name) : "？？？") + "</div>" + (caught ? typeBadgesHtml(id) : "") + "</div>";
       }).join("") + "</div>";
-    var bd = modal("精靈圖鑑", body);
-    $all(".dex-cell.unknown [data-sprite-name]", bd).forEach(function (el) { el.setAttribute("data-sil", "1"); });
-    $all("[data-sprite-name]", bd).forEach(function (el) {
-      mountSprite(el, el.getAttribute("data-sprite-name"), 2, el.getAttribute("data-sil") ? { silhouette: true, tint: "#4a4a55" } : {});
-    });
+    var bd = modal("精靈圖鑑", body, "", function () { fillSprites(bd); });
   }
 
   function openNotes() {
     var notes = state.wrongNotes || [];
-    var body;
-    if (!notes.length) body = "<p>目前沒有錯題。答錯兩次的題目會自動記在這裡，方便複習！</p>";
-    else body = "<p>共 " + notes.length + " 題。再挑戰一次，把牠們變成你的力量吧！</p>" + notes.slice().reverse().map(function (n) {
-      var q = n;
-      return '<div class="note"><div class="n-meta">' + SUBJECTS[q.subject].name + "・" + D.TIER_NAMES[q.tier] + "　第 " + q.floor + " 層</div>" +
-        '<div class="n-q">' + esc(q.question) + "</div>" +
-        '<div class="n-a">正確答案：' + esc(q.options[q.answerIndex]) + "</div>" +
-        '<div class="n-e">' + esc(q.explanation) + "</div></div>";
-    }).join("");
-    modal("錯題筆記", body);
+    var body = notes.length ? notes.map(function (n) {
+      return '<div class="note"><div class="n-meta">' + SUBJECTS[n.subject].name + "・" + D.TIER_NAMES[n.tier] +
+        (n.floor ? "・第" + n.floor + "層" : "") + '</div><div class="n-q">' + esc(n.question) +
+        '</div><div class="n-a">正解：' + esc(n.options[n.answerIndex]) + '</div><div class="n-e">' + esc(n.explanation) + "</div></div>";
+    }).join("") : "<p>還沒有錯題。答錯兩次的題目會自動記錄在這裡喔！</p>";
+    modal("錯題筆記（" + notes.length + "）", body);
   }
 
   function openTypeChart() {
-    var order = ["grass", "earth", "thunder", "water", "wind"];
-    var cycle = "";
-    for (var i = 0; i < order.length; i++) {
-      var el = order[i];
-      cycle += elementTagByElement(el) + '<span>剋 ▶</span>';
-    }
-    cycle += elementTagByElement(order[0]);
-    var head = "<tr><th>攻擊＼防守</th>" + order.map(function (e) { return "<th>" + elementTagByElement(e) + "</th>"; }).join("") + "</tr>";
-    var rows = order.map(function (a) {
-      return "<tr><th>" + elementTagByElement(a) + "</th>" + order.map(function (d) {
-        var ef = effectiveness(a, d);
-        var txt = ef.mult === 1.5 ? "◎ 1.5×" : ef.mult === 0.75 ? "△ 0.75×" : "1×";
-        var bg = ef.mult === 1.5 ? "#cfe8b8" : ef.mult === 0.75 ? "#f2bfae" : "#fffdf2";
-        return '<td style="background:' + bg + '">' + txt + "</td>";
-      }).join("") + "</tr>";
-    }).join("");
-    var body = '<div class="cycle">' + cycle + "</div>" +
-      '<table class="chart-table">' + head + rows + "</table>" +
-      '<p style="margin-top:10px">◎ 效果絕佳：傷害 ×1.5　　△ 效果不太好：傷害 ×0.75</p>' +
-      "<p>攻擊的屬性由<b>抽到的題目科目</b>決定：答對數學題就使出雷屬性攻擊，答對英語題就使出風屬性攻擊。</p>" +
-      "<p>治療不受科目影響，答對任何科目都能治療；抽到國語（水）題時會額外多回復一點。</p>";
+    var els = ["grass", "earth", "thunder", "water", "wind"];
+    var names = els.map(elementName);
+    var body = '<div class="cycle">' + names.map(function (n, i) {
+      return esc(n) + (i < names.length - 1 ? " → " : " → " + esc(names[0]));
+    }).join("") + "</div>" +
+      "<p style='text-align:center;font-size:14px'>實線循環是基本克制（2×）；另外還有「隔一屬」的克制，所以複合屬性相乘時可能出現 4×（超級絕佳）或 0.25×（幾乎無效）！本系招式還有 1.5× STAB。</p>" +
+      '<table class="chart-table"><tr><th>攻擊＼防禦</th>' + names.map(function (n) { return "<th>" + n + "</th>"; }).join("") + "</tr>" +
+      els.map(function (att) {
+        return "<tr><th>" + elementName(att) + "</th>" + els.map(function (def) {
+          var m = typePairMult(att, def);
+          var t = m > 1 ? "◎ 2×" : m < 1 ? "△ 0.5×" : "－";
+          return "<td>" + t + "</td>";
+        }).join("") + "</tr>";
+      }).join("") + "</table>";
     modal("屬性相剋表", body);
   }
 
-  /* ======================= 戰鬥 ======================= */
-  function floorInfo(n) { return D.FLOORS[n - 1]; }
+  /* ======================= 戰鬥開始／波次 ======================= */
+  function makeEnemy(sid, level) {
+    var mon = {
+      sid: sid, level: level, iv: rollIV(), ev: emptyEV(),
+      nature: pick(NATURES).id, status: null, sleepTurns: 0, hp: 1, _enemy: true
+    };
+    mon.hp = maxHp(mon);
+    return mon;
+  }
+
+  function buildWaves(floor) {
+    var f = floorInfo(floor);
+    if (f.fixedWaves && f.fixedWaves.length) {
+      return f.fixedWaves.map(function (sid, i) {
+        var lv = i === f.fixedWaves.length - 1 ? f.level : Math.max(15, f.level - 2);
+        state.dexSeen[sid] = true;
+        return makeEnemy(sid, lv);
+      });
+    }
+    var count = f.waves || 1;
+    var waves = [];
+    for (var i = 0; i < count; i++) {
+      var sid;
+      if (f.boss && i === count - 1) {
+        sid = f.boss;
+      } else {
+        var pool = f.pool.slice();
+        var tries = 0;
+        do { sid = pick(pool); tries++; } while (tries < 8 && waves.length && waves[waves.length - 1].sid === sid && pool.length > 1);
+      }
+      var lv = f.level + (i > 0 ? Math.floor(i / 2) : 0);
+      if (f.boss && i === count - 1) lv = f.level;
+      var enemy = makeEnemy(sid, lv);
+      waves.push(enemy);
+      state.dexSeen[sid] = true;
+    }
+    return waves;
+  }
 
   function startFloor(floor) {
     var f = floorInfo(floor);
-    var sid = f.boss ? f.boss : pick(f.pool);
-    // 先發：第一隻還能戰鬥的
     var first = 0;
     for (var i = 0; i < state.party.length; i++) if (state.party[i].hp > 0) { first = i; break; }
     if (state.party.every(function (m) { return m.hp <= 0; })) {
       toast("夥伴們都累壞了，先按「休息」回復吧！");
       return;
     }
-    var enemy = { sid: sid, level: f.level, hp: 1 };
-    enemy.hp = maxHp(enemy);
-    state.dexSeen[sid] = true;
+    var waves = buildWaves(floor);
     battle = {
       floor: floor,
       tier: f.tier,
       boss: !!f.boss,
-      enemy: enemy,
+      waves: waves,
+      waveIndex: 0,
+      enemy: waves[0],
       active: first,
       phase: "intro",
       action: null,
+      tactic: null,
       question: null,
       attempt: 1,
       wrongChoices: [],
-      shield: 0,       // 0 無、0.5 減傷一半、0.25 減傷四分之一
+      cutUsed: false,
+      hintUsed: false,
+      shield: 0,
       focus: 0,
+      pStages: { atk: 0, def: 0, spd: 0 },
+      eStages: { atk: 0, def: 0, spd: 0 },
+      protect: false,
+      goldEarned: 0,
+      firstTryBonus: 0,
       over: false,
       stats: { correct: 0, wrong: 0 },
       log: ""
     };
     renderBattle();
     var intro = "第 " + floor + " 層「" + f.name + "」——" +
-      (battle.boss ? "頭目 " : "野生的 ") + SPECIES[sid].name + " 出現了！";
+      (battle.waves.length > 1
+        ? ("連續戰鬥 " + battle.waves.length + " 隻！第 1 隻是 " + (battle.boss && battle.waveIndex === battle.waves.length - 1 ? "頭目 " : "野生的 ") + SPECIES[battle.enemy.sid].name + "！")
+        : ((battle.boss ? "頭目 " : "野生的 ") + SPECIES[battle.enemy.sid].name + " 出現了！"));
     say(intro, function () {
       say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
     });
@@ -721,11 +1606,15 @@
   function renderBattle() {
     view = "battle";
     var f = floorInfo(battle.floor);
+    var waveLabel = battle.waves.length > 1
+      ? '<div class="wave-banner" id="wave-banner">第 ' + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻</div>"
+      : "";
     screenEl.innerHTML =
       '<section class="scene battle-scene" id="battle-scene">' +
       '<div class="battlefield" id="battlefield">' +
       '<canvas class="bg" id="battle-bg"></canvas>' +
-      '<div class="floor-banner">第 ' + battle.floor + " 層・" + f.name + "　" + D.TIER_NAMES[battle.tier] + "題</div>" +
+      '<div class="floor-banner">第 ' + battle.floor + " 層・" + f.name + "　" + D.TIER_NAMES[battle.tier] + "題　🪙 " + state.gold + "</div>" +
+      waveLabel +
       '<div class="platform enemy"></div><div class="platform player"></div>' +
       '<div class="combatant enemy-mon idle" id="enemy-mon"></div>' +
       '<div class="combatant player-mon idle" id="player-mon"></div>' +
@@ -744,6 +1633,7 @@
 
   function drawBattleBg(floor) {
     var c = $("#battle-bg");
+    if (!c) return;
     var w = c.clientWidth || 800, h = c.clientHeight || 400;
     c.width = w; c.height = h;
     var ctx = c.getContext("2d");
@@ -756,7 +1646,6 @@
     var p = palettes[floor >= 10 ? 3 : floor >= 8 ? 3 : floor >= 5 ? 2 : floor >= 4 ? 1 : 0];
     var px = 8;
     var horizon = Math.floor(h * 0.42);
-    // 牆壁磚塊
     for (var y = 0; y < horizon; y += px * 2) {
       for (var x = 0; x < w; x += px * 4) {
         var off = (y / (px * 2)) % 2 ? px * 2 : 0;
@@ -764,7 +1653,6 @@
         ctx.fillRect(x - off, y, px * 4 - 2, px * 2 - 2);
       }
     }
-    // 地面
     for (var y2 = horizon; y2 < h; y2 += px * 2) {
       var depth = (y2 - horizon) / (h - horizon);
       var size = px * (2 + Math.floor(depth * 3));
@@ -773,17 +1661,13 @@
         ctx.fillRect(x2, y2, size * 2 - 2, px * 2 - 1);
       }
     }
-    ctx.fillStyle = p.wall2;
-    ctx.fillRect(0, horizon - 4, w, 6);
-    // 苔蘚 / 裝飾
+    ctx.fillStyle = p.wall2; ctx.fillRect(0, horizon - 4, w, 6);
     ctx.fillStyle = p.moss;
     for (var i = 0; i < 14; i++) {
       var mx = (i * 97 + floor * 31) % w, my = horizon + 10 + ((i * 53) % Math.max(10, h - horizon - 20));
       ctx.fillRect(mx, my, px, px / 2);
       ctx.fillRect(mx + px, my - px / 2, px / 2, px / 2);
     }
-    // 火把光點
-    ctx.fillStyle = "#f2c14e";
     [0.12, 0.88].forEach(function (fx) {
       var tx = Math.floor(w * fx);
       ctx.fillStyle = "#5a3a22"; ctx.fillRect(tx, horizon * 0.35, 6, 26);
@@ -792,14 +1676,32 @@
     });
   }
 
+  function stagesHtml(stages) {
+    var out = "";
+    [["atk", "攻"], ["def", "防"], ["spd", "速"]].forEach(function (pair) {
+      var v = stages[pair[0]] || 0;
+      if (v) out += '<span class="stage-pill ' + (v > 0 ? "up" : "down") + '">' + pair[1] + (v > 0 ? "+" : "") + v + "</span>";
+    });
+    return out;
+  }
+  function statusHtml(mon, extra) {
+    var out = "";
+    if (mon.status) out += '<span class="status-pill ' + mon.status + '">' + statusName(mon.status) + "</span>";
+    if (extra) out += extra;
+    return out;
+  }
+
   function updateHuds() {
     var e = battle.enemy, esp = SPECIES[e.sid];
     var eh = $("#hud-enemy");
     if (eh) {
       var er = e.hp / maxHp(e);
+      var isBossNow = battle.boss && battle.waveIndex === battle.waves.length - 1;
       eh.innerHTML =
-        '<div class="hud-row"><span class="hud-name">' + (battle.boss ? "頭目 " : "") + esc(esp.name) + '</span><span class="hud-lv">Lv' + e.level + "</span></div>" +
-        '<div class="hud-tags">' + subjectTag(esp.subject) + (battle.boss ? '<span class="tag" style="background:#f2bfae">無法捕捉</span>' : (er < CFG.CAPTURE_HP_RATIO ? '<span class="tag" style="background:#ffe08a">可捕捉！</span>' : "")) + "</div>" +
+        '<div class="hud-row"><span class="hud-name">' + (isBossNow ? "頭目 " : "") + esc(esp.name) + '</span><span class="hud-lv">Lv' + e.level + "</span></div>" +
+        '<div class="hud-tags">' + typeBadgesHtml(e.sid) + statusHtml(e) + stagesHtml(battle.eStages) +
+        (isBossNow ? '<span class="tag" style="background:#f2bfae">無法捕捉</span>' :
+          (er < CFG.CAPTURE_HP_RATIO ? '<span class="tag" style="background:#ffe08a">可捕捉！</span>' : "")) + "</div>" +
         '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(er) + '"><i style="width:' + (er * 100) + '%"></i></div></div>';
     }
     var m = activeMon(), sp = SPECIES[m.sid];
@@ -808,12 +1710,14 @@
       var mr = m.hp / maxHp(m);
       ph.innerHTML =
         '<div class="hud-row"><span class="hud-name">' + esc(sp.name) + '</span><span class="hud-lv">Lv' + m.level + "</span></div>" +
-        '<div class="hud-tags">' + subjectTag(sp.subject) +
-        (battle.shield ? '<span class="tag status-shield">防禦中</span>' : "") +
+        '<div class="hud-tags">' + typeBadgesHtml(m.sid) + statusHtml(m, battle.protect || battle.shield ? '<span class="status-pill protect">防禦中</span>' : "") +
+        stagesHtml(battle.pStages) +
         (battle.focus ? '<span class="tag status-focus">專注 ×' + battle.focus + "</span>" : "") + "</div>" +
         '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(mr) + '"><i style="width:' + (mr * 100) + '%"></i></div></div>' +
         '<div class="hud-hpnum">' + m.hp + " / " + maxHp(m) + "</div>";
     }
+    var wb = $("#wave-banner");
+    if (wb) wb.textContent = "第 " + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻";
   }
 
   /* ---------- 訊息框 ---------- */
@@ -825,11 +1729,10 @@
     bb.innerHTML = '<div class="pxbox msgbox" id="msgbox" tabindex="0"><span id="msg-text"></span><span class="continue" id="msg-continue" hidden>▼</span></div><div id="msg-side"></div>';
     $("#msg-text").textContent = text || "";
   }
-  // 顯示訊息，點一下或按 Enter 繼續
   function say(text, cb) {
     if (view !== "battle") return;
     var bb = $("#battle-bottom");
-    if (!$("#msgbox") || !$("#msg-side") || bb.querySelector(".quiz-panel") || bb.querySelector(".cmd-grid") || bb.querySelector(".switch-list")) showMessageBox("");
+    if (!$("#msgbox") || !$("#msg-side") || bb.querySelector(".quiz-panel") || bb.querySelector(".cmd-grid") || bb.querySelector(".switch-list") || bb.querySelector(".tactic-list") || bb.querySelector(".item-list")) showMessageBox("");
     battle.phase = "message";
     $("#msg-text").textContent = text;
     var cont = $("#msg-continue");
@@ -848,50 +1751,171 @@
     if (cb) cb();
   }
 
-  /* ---------- 指令 ---------- */
   function canCapture() {
     var e = battle.enemy;
-    return !battle.boss && e.hp > 0 && e.hp / maxHp(e) < CFG.CAPTURE_HP_RATIO;
+    var isBossNow = battle.boss && battle.waveIndex === battle.waves.length - 1;
+    return !isBossNow && e.hp > 0 && e.hp / maxHp(e) < CFG.CAPTURE_HP_RATIO;
   }
 
   function showCommands() {
     if (!battle || battle.over) return;
     battle.phase = "command";
     battle.action = null;
+    battle.tactic = null;
     battle.question = null;
+    battle.cutUsed = false;
+    battle.hintUsed = false;
     msgCallback = null;
+    battle.protect = false;
     var bb = $("#battle-bottom");
     var m = activeMon();
     var fullHp = m.hp >= maxHp(m);
     var capOk = canCapture();
-    var capTitle = battle.boss ? "頭目無法捕捉" : capOk ? "捕捉" : "敵方 HP 低於 30% 才能捕捉";
+    var capTitle = (battle.boss && battle.waveIndex === battle.waves.length - 1) ? "頭目無法捕捉" : capOk ? "捕捉" : "敵方 HP 低於 " + Math.round(CFG.CAPTURE_HP_RATIO * 100) + "% 才能捕捉";
     bb.innerHTML =
       '<div class="pxbox msgbox" id="msgbox"><span id="msg-text">' + esc(SPECIES[m.sid].name) + " 要做什麼？\n選擇行動後，會出現一題" + D.TIER_NAMES[battle.tier] + "題目。</span></div>" +
-      '<div class="cmd-grid" id="cmd-grid">' +
+      '<div class="cmd-grid v2" id="cmd-grid">' +
       '<button class="btn cmd-attack" data-cmd="attack" id="cmd-attack"><span class="key">1</span>攻擊</button>' +
       '<button class="btn cmd-defend" data-cmd="defend" id="cmd-defend"><span class="key">2</span>防禦</button>' +
       '<button class="btn cmd-heal" data-cmd="heal" id="cmd-heal"' + (fullHp ? ' disabled title="HP 已滿"' : "") + '><span class="key">3</span>治療</button>' +
-      '<button class="btn cmd-catch" data-cmd="capture" id="cmd-capture"' + (capOk ? "" : " disabled") + ' title="' + capTitle + '"><span class="key">4</span>捕捉</button>' +
-      '<button class="btn cmd-switch" data-cmd="switch" id="cmd-switch"><span class="key">5</span>換夥伴</button>' +
+      '<button class="btn cmd-tactic" data-cmd="tactic" id="cmd-tactic"><span class="key">4</span>特技</button>' +
+      '<button class="btn cmd-item" data-cmd="item" id="cmd-item"><span class="key">5</span>道具</button>' +
+      '<button class="btn cmd-catch" data-cmd="capture" id="cmd-capture"' + (capOk ? "" : " disabled") + ' title="' + capTitle + '"><span class="key">6</span>捕捉</button>' +
+      '<button class="btn cmd-switch" data-cmd="switch" id="cmd-switch"><span class="key">7</span>換夥伴</button>' +
       "</div>";
     $all("[data-cmd]").forEach(function (b) {
       b.onclick = function () {
         var cmd = b.getAttribute("data-cmd");
         window.SFX.play("select");
         if (cmd === "switch") { openSwitch(false); return; }
+        if (cmd === "tactic") { openTactics(); return; }
+        if (cmd === "item") { openBattleItems(); return; }
         startQuestion(cmd);
       };
     });
     save();
   }
 
-  var ACTION_NAMES = { attack: "攻擊", defend: "防禦", heal: "治療", capture: "捕捉" };
+  var ACTION_NAMES = { attack: "攻擊", defend: "防禦", heal: "治療", capture: "捕捉", tactic: "特技" };
+
+  function openTactics() {
+    battle.phase = "tactic";
+    var bb = $("#battle-bottom");
+    bb.innerHTML = '<div class="pxbox msgbox"><b>選擇特技／戰術</b>（答對題目後發動）</div><div class="tactic-list" id="tactic-list"></div>';
+    var list = $("#tactic-list");
+    D.TACTICS.forEach(function (t) {
+      var b = document.createElement("button");
+      b.className = "btn";
+      b.innerHTML = "<b>" + esc(t.name) + "</b>（優先度 " + (t.priority > 0 ? "+" : "") + t.priority + "）<br><span style='font-size:13px'>" + esc(t.desc) + "</span>";
+      b.onclick = function () {
+        window.SFX.play("select");
+        battle.tactic = t.id;
+        startQuestion("tactic");
+      };
+      list.appendChild(b);
+    });
+    var back = document.createElement("button");
+    back.className = "btn"; back.textContent = "返回";
+    back.onclick = function () { window.SFX.play("cursor"); showCommands(); };
+    list.appendChild(back);
+  }
+
+  function openBattleItems() {
+    battle.phase = "item";
+    var bb = $("#battle-bottom");
+    bb.innerHTML = '<div class="pxbox msgbox"><b>使用道具</b>（藥水／解藥免答題；球類用於捕捉）</div><div class="item-list" id="item-list"></div>';
+    var list = $("#item-list");
+    function addItem(id, label, fn, disabled) {
+      var n = state.bag[id] || 0;
+      var b = document.createElement("button");
+      b.className = "btn";
+      b.disabled = !!disabled || n <= 0;
+      b.innerHTML = label + "（剩 " + n + "）";
+      b.onclick = function () { window.SFX.play("select"); fn(); };
+      list.appendChild(b);
+    }
+    addItem("potion", "回復藥水（回復 50% HP）", function () {
+      var m = activeMon();
+      if (m.hp >= maxHp(m)) { toast("HP 已滿"); return; }
+      state.bag.potion--;
+      var heal = Math.max(1, Math.round(maxHp(m) * 0.5));
+      m.hp = Math.min(maxHp(m), m.hp + heal);
+      window.SFX.play("heal"); updateHuds();
+      say(SPECIES[m.sid].name + " 回復了 " + heal + " 點 HP！", function () { enemyTurn(); });
+    }, activeMon().hp >= maxHp(activeMon()));
+    addItem("fullcure", "萬能解藥（解除異常）", function () {
+      var m = activeMon();
+      if (!m.status) { toast("沒有異常狀態"); return; }
+      state.bag.fullcure--;
+      m.status = null; m.sleepTurns = 0;
+      window.SFX.play("heal"); updateHuds();
+      say(SPECIES[m.sid].name + " 的異常狀態解除了！", function () { enemyTurn(); });
+    }, !activeMon().status);
+    if (canCapture()) {
+      addItem("ball_poke", "精靈球（捕捉 ×1.0）", function () { useBall("poke"); });
+      addItem("ball_great", "超級球（捕捉 ×1.5）", function () { useBall("great"); });
+      addItem("ball_ultra", "高級球（捕捉 ×2.2）", function () { useBall("ultra"); });
+    }
+    var back = document.createElement("button");
+    back.className = "btn"; back.textContent = "返回";
+    back.onclick = function () { window.SFX.play("cursor"); showCommands(); };
+    list.appendChild(back);
+  }
+
+  function catchChancePercent(ballKey) {
+    var e = battle.enemy;
+    var hpMax = maxHp(e);
+    var hpRatio = e.hp / hpMax;
+    // 簡化捕捉率：基礎依 HP，狀態與球種加乘
+    var base = clamp(1 - hpRatio, 0.05, 0.95);
+    var statusMult = 1;
+    if (e.status && CFG.STATUS_CATCH_MULT[e.status]) statusMult = CFG.STATUS_CATCH_MULT[e.status];
+    var ballMult = CFG.BALL_MULT[ballKey] || 1;
+    var relicMult = hasRelic("catch_glove") ? 1.2 : 1;
+    return clamp(base * statusMult * ballMult * relicMult * 0.85, 0.05, 0.95);
+  }
+
+  function useBall(ballKey) {
+    var bagKey = "ball_" + ballKey;
+    // 防卡關：沒球送 1 顆基本球
+    if ((state.bag.ball_poke || 0) + (state.bag.ball_great || 0) + (state.bag.ball_ultra || 0) <= 0) {
+      state.bag.ball_poke = 1;
+    }
+    if ((state.bag[bagKey] || 0) <= 0) { toast("沒有這種球了"); return; }
+    var chance = catchChancePercent(ballKey);
+    var bb = $("#battle-bottom");
+    bb.innerHTML = '<div class="pxbox msgbox"><b>確認捕捉</b><div class="catch-chance">預估成功率約 ' + Math.round(chance * 100) +
+      "%（HP、異常狀態、球種都會影響）</div></div>" +
+      '<div class="item-list">' +
+      '<button class="btn btn-primary" id="ball-yes">投出！</button>' +
+      '<button class="btn" id="ball-no">取消</button></div>';
+    $("#ball-yes").onclick = function () {
+      state.bag[bagKey]--;
+      // 仍保證至少能有基本球路徑：若全空，下次會自動補
+      startQuestion("capture");
+      battle.ballKey = ballKey;
+      battle.precomputedCatch = chance;
+      // actually capture should still require quiz in original design - keep quiz
+      // Wait - we already started question above wrongly. Fix: set action and render quiz
+    };
+    // Fix flow: set capture with ball then quiz
+    $("#ball-yes").onclick = function () {
+      window.SFX.play("select");
+      state.bag[bagKey]--;
+      battle.ballKey = ballKey;
+      battle.precomputedCatch = chance;
+      startQuestion("capture");
+    };
+    $("#ball-no").onclick = function () { openBattleItems(); };
+  }
 
   function startQuestion(action) {
     battle.action = action;
     battle.question = drawQuestion(battle.tier);
     battle.attempt = 1;
     battle.wrongChoices = [];
+    battle.cutUsed = false;
+    battle.hintUsed = false;
     renderQuiz();
     save();
   }
@@ -899,29 +1923,92 @@
   function renderQuiz() {
     battle.phase = "quiz";
     var q = battle.question;
-    var subj = SUBJECTS[q.subject];
     var bb = $("#battle-bottom");
+    var actLabel = battle.action === "tactic"
+      ? ("特技・" + (D.TACTICS.filter(function (t) { return t.id === battle.tactic; })[0] || {}).name)
+      : ACTION_NAMES[battle.action];
+    var cutN = state.bag.cutcard || 0;
+    var hintN = state.bag.hintcard || 0;
+    var freeCut = hasRelic("cut_charm") && !battle.cutUsed && !battle._charmCutUsed;
+    var autoHint = hasRelic("wise_quill");
     bb.innerHTML =
       '<div class="quiz-panel" id="quiz-panel">' +
       '<div class="pxbox quiz-q">' +
-      '<div class="quiz-meta"><span class="tag" style="background:#2f3a5c;color:#ffd84a">行動：' + ACTION_NAMES[battle.action] + "</span>" +
+      '<div class="quiz-meta"><span class="tag" style="background:#2f3a5c;color:#ffd84a">行動：' + esc(actLabel) + "</span>" +
       subjectTag(q.subject) + '<span class="tag tier-' + q.tier + '">' + D.TIER_NAMES[q.tier] + "</span></div>" +
       '<div class="quiz-text" id="quiz-text">' + esc(q.question) + "</div>" +
       '<div class="quiz-hint" id="quiz-hint">' + (battle.attempt === 2 ? "再試一次！這次答對的話，效果會減半。" : "選出正確答案（可按鍵盤 1–4）") + "</div>" +
+      '<div class="quiz-helpers" id="quiz-helpers">' +
+      '<button class="btn btn-small" id="use-cut"' + ((!freeCut && cutN <= 0) || battle.cutUsed || battle.wrongChoices.length >= 2 ? " disabled" : "") + '>' + (freeCut ? "✂ 刪去護符" : ("🪙 刪去卡（剩 " + cutN + "）")) + '</button>' +
+      '<button class="btn btn-small" id="use-hint"' + ((!autoHint && hintN <= 0) || battle.hintUsed ? " disabled" : "") + '>' + (autoHint ? "✒ 智慧羽筆" : ("💡 提示卡（剩 " + hintN + "）")) + '</button>' +
+      "</div>" +
+      '<div class="hint-box" id="hint-box" hidden></div>' +
       "</div>" +
       '<div class="quiz-options" id="quiz-options"></div>' +
       "</div>";
     var opts = $("#quiz-options");
     q.options.forEach(function (o, i) {
       var b = document.createElement("button");
-      b.className = "btn opt" + (battle.wrongChoices.indexOf(i) >= 0 ? " wrong" : "");
+      var cut = battle.wrongChoices.indexOf(i) >= 0;
+      b.className = "btn opt" + (cut ? " wrong cut" : "");
       b.id = "opt-" + i;
       b.setAttribute("data-opt", i);
-      b.disabled = battle.wrongChoices.indexOf(i) >= 0;
+      b.disabled = cut;
       b.innerHTML = '<span class="letter">' + (i + 1) + "</span><span>" + esc(o) + "</span>";
       b.onclick = function () { answerQuestion(i); };
       opts.appendChild(b);
     });
+    $("#use-cut").onclick = function () {
+      if (battle.cutUsed) return;
+      var usingCharm = hasRelic("cut_charm") && !battle._charmCutUsed;
+      if (!usingCharm && (state.bag.cutcard || 0) <= 0) return;
+      var wrongs = [0, 1, 2, 3].filter(function (i) { return i !== q.answerIndex && battle.wrongChoices.indexOf(i) < 0; });
+      // shuffle and take 2
+      for (var i = wrongs.length - 1; i > 0; i--) {
+        var j = randInt(i + 1); var t = wrongs[i]; wrongs[i] = wrongs[j]; wrongs[j] = t;
+      }
+      var remove = wrongs.slice(0, 2);
+      remove.forEach(function (i) {
+        if (battle.wrongChoices.indexOf(i) < 0) battle.wrongChoices.push(i);
+      });
+      if (hasRelic("cut_charm") && !battle._charmCutUsed) {
+        battle._charmCutUsed = true;
+      } else {
+        state.bag.cutcard--;
+      }
+      battle.cutUsed = true;
+      window.SFX.play("select");
+      save();
+      renderQuiz();
+      toast("刪去了 2 個錯誤選項！");
+    };
+    $("#use-hint").onclick = function () {
+      if (battle.hintUsed) return;
+      if (!(hasRelic("wise_quill")) && (state.bag.hintcard || 0) <= 0) return;
+      if (!hasRelic("wise_quill")) state.bag.hintcard--;
+      battle.hintUsed = true;
+      window.SFX.play("select");
+      save();
+      renderQuiz();
+      var box = $("#hint-box");
+      // 不直接給字母：從解釋取關鍵提示
+      var hint = q.explanation.replace(/答案是[^。]*/g, "").slice(0, 60);
+      if (!hint) hint = "想想「" + SUBJECTS[q.subject].name + "」這一科的關鍵概念！";
+      box.hidden = false;
+      box.textContent = "提示：" + hint + (hint.length >= 60 ? "…" : "");
+    };
+    function showHintBox() {
+      var box2 = $("#hint-box");
+      if (!box2) return;
+      var hint2 = q.explanation.replace(/答案是[^。]*/g, "").slice(0, 60);
+      box2.hidden = false;
+      box2.textContent = "提示：" + (hint2 || ("想想「" + SUBJECTS[q.subject].name + "」這一科的關鍵概念！"));
+    }
+    if (battle.hintUsed) showHintBox();
+    else if (hasRelic("wise_quill")) {
+      battle.hintUsed = true;
+      showHintBox();
+    }
   }
 
   function answerQuestion(i) {
@@ -934,6 +2021,7 @@
       var btn = $("#opt-" + i);
       if (btn) btn.classList.add("right");
       var half = battle.attempt === 2;
+      if (!half) battle.firstTryBonus += CFG.GOLD_FIRST_TRY_BONUS;
       battle.phase = "resolving";
       $all(".opt").forEach(function (b) { b.disabled = true; });
       recordCorrect(q.subject);
@@ -951,7 +2039,7 @@
       battle.stats.wrong++;
       recordWrong(q);
       var btn2 = $("#opt-" + i);
-      if (btn2) { btn2.classList.add("wrong"); }
+      if (btn2) btn2.classList.add("wrong");
       battle.phase = "resolving";
       $all(".opt").forEach(function (b) { b.disabled = true; });
       setTimeout(function () {
@@ -962,7 +2050,20 @@
 
   function recordCorrect(subject) {
     battle.stats.correct++;
-    state.subjectCorrect[subject] = (state.subjectCorrect[subject] || 0) + 1;
+    var add = 1 + (hasRelic("evo_catalyst") ? 1 : 0);
+    state.subjectCorrect[subject] = (state.subjectCorrect[subject] || 0) + add;
+    // subject badges
+    if (battle && !battle.subjectProc) battle.subjectProc = {};
+    if (subject === "math" && hasRelic("math_badge")) battle._dmgBonus = (battle._dmgBonus || 0) + 0.15;
+    if (subject === "english" && hasRelic("eng_badge") && !battle.subjectProc.eng) {
+      battle.pStages.spd = clamp((battle.pStages.spd || 0) + 1, -6, 6);
+      battle.subjectProc.eng = true;
+    }
+    if (subject === "science" && hasRelic("sci_badge") && !battle.subjectProc.sci) {
+      battle.pStages.def = clamp((battle.pStages.def || 0) + 1, -6, 6);
+      battle.subjectProc.sci = true;
+    }
+    if (subject === "social" && hasRelic("soc_badge")) battle._socGuard = true;
     checkEvolutions();
   }
   function recordWrong(q) {
@@ -999,61 +2100,125 @@
     save();
   }
 
-  /* ---------- 行動結算 ---------- */
+  /* ---------- 優先度與行動結算 ---------- */
+  function playerPriority() {
+    if (battle.action === "tactic") {
+      var t = D.TACTICS.filter(function (x) { return x.id === battle.tactic; })[0];
+      return t ? t.priority : 0;
+    }
+    return 0;
+  }
+
   function resolveAction(half) {
-    var factor = half ? CFG.SECOND_TRY_FACTOR : 1;
+    var factor = half ? (hasRelic("scholar_glasses") ? 0.7 : CFG.SECOND_TRY_FACTOR) : 1;
     var q = battle.question;
     var subj = SUBJECTS[q.subject];
     showMessageBox("");
     var prefix = half ? "第二次答對了！效果減半。" : "答對了！";
-    if (battle.action === "attack") doAttack(factor, prefix, subj);
-    else if (battle.action === "defend") doDefend(half, prefix);
-    else if (battle.action === "heal") doHeal(factor, prefix, q.subject);
-    else if (battle.action === "capture") doCapture(half, prefix);
+
+    // 先制：玩家優先度 > 0 時先結算玩家行動，再敵方
+    var pPri = playerPriority();
+    if (pPri > 0) {
+      runPlayerAction(factor, prefix, subj, function () {
+        if (!battle || battle.over) return;
+        if (battle.enemy.hp <= 0) { onEnemyDefeated(); return; }
+        enemyTurn();
+      });
+    } else {
+      // 比速度：玩家快則先手，否則敵方可能先手（對攻擊／特技）
+      var m = activeMon(), e = battle.enemy;
+      var pSpd = battleSpd(m, battle.pStages);
+      var eSpd = battleSpd(e, battle.eStages);
+      var playerFirst = pSpd > eSpd || (pSpd === eSpd && Math.random() < 0.5);
+      if (battle.action === "defend" || battle.action === "heal" || battle.action === "capture") {
+        playerFirst = true; // 這些行動視為準備動作，先結算
+      }
+      if (playerFirst) {
+        var orderMsg = pSpd > eSpd ? "速度較快，搶先行動！" : "";
+        runPlayerAction(factor, prefix + (orderMsg ? orderMsg : ""), subj, function () {
+          if (!battle || battle.over) return;
+          if (battle.enemy.hp <= 0) { onEnemyDefeated(); return; }
+          enemyTurn();
+        });
+      } else {
+        say(prefix + "但是對手速度較快，搶先行動！", function () {
+          enemyTurnThenPlayer(factor, prefix, subj);
+        });
+      }
+    }
   }
 
-  function doAttack(factor, prefix, subj) {
+  function enemyTurnThenPlayer(factor, prefix, subj) {
+    // 敵方先打，若玩家沒倒再做玩家行動
+    doEnemyAttack(function () {
+      if (!battle || battle.over) return;
+      if (activeMon().hp <= 0) { afterFaint(); return; }
+      runPlayerAction(factor, "", subj, function () {
+        if (!battle || battle.over) return;
+        if (battle.enemy.hp <= 0) { onEnemyDefeated(); return; }
+        // 敵方已出手過，進指令
+        endOfTurnEffects(function () { showCommands(); });
+      });
+    }, true); // skipEndTurn - we'll handle after player
+  }
+
+  function runPlayerAction(factor, prefix, subj, then) {
+    if (battle.action === "attack") doAttack(factor, prefix, subj, then);
+    else if (battle.action === "defend") doDefend(factor < 1, prefix, then);
+    else if (battle.action === "heal") doHeal(factor, prefix, battle.question.subject, then);
+    else if (battle.action === "capture") doCapture(factor < 1, prefix, then);
+    else if (battle.action === "tactic") doTactic(factor, prefix, subj, then);
+    else then();
+  }
+
+  function doAttack(factor, prefix, subj, then) {
+    then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
     var m = activeMon(), e = battle.enemy;
     var attEl = subj.element;
-    var defEl = elementOfSpecies(e.sid);
-    var ef = effectiveness(attEl, defEl);
+    var defTypes = typesOf(e);
+    var ef = effectiveness(attEl, defTypes);
+    var stab = hasSTAB(m, attEl);
     var focusBonus = 1 + battle.focus * CFG.FOCUS_DAMAGE_BONUS;
-    var usedFocus = battle.focus;
     battle.focus = 0;
-    var dmg = (atkOf(m) * 1.6 + 4 - defOf(e) * 0.4) * ef.mult * factor * focusBonus * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
+    var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4)
+      * ef.mult * factor * focusBonus * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
+    if (battle._dmgBonus) dmg *= (1 + battle._dmgBonus);
+    battle._dmgBonus = 0;
     dmg = Math.max(1, Math.round(dmg));
     e.hp = Math.max(0, e.hp - dmg);
     var moveName = { thunder: "雷電衝擊", water: "水之波動", wind: "旋風斬", grass: "葉刃飛舞", earth: "大地投石" }[attEl];
-    say(prefix + SPECIES[m.sid].name + " 使出" + subj.name + "的" + subj.elementName + "屬性招式「" + moveName + "」！" +
-      (usedFocus ? "（專注加成）" : ""), function () {
+    var badges = (stab ? '<span class="log-badge">本系加成！</span>' : "") +
+      (ef.label ? '<span class="log-badge">' + ef.label + "</span>" : "");
+    window.SFX.play("attack");
+    say(prefix + SPECIES[m.sid].name + " 使出" + moveName + "！" + badges.replace(/<[^>]+>/g, " "), function () {
       animateAttack(attEl, "enemy", ef.mult > 1).then(function () {
         updateHuds();
-        var msg = "造成 " + dmg + " 點傷害！" + (ef.label ? " " + ef.label : "");
-        say(msg, function () {
-          showEvolutionThen(function () {
-            if (e.hp <= 0) winBattle();
-            else enemyTurn();
-          });
+        say("造成 " + dmg + " 點傷害！" + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
+          if (e.hp <= 0) { onEnemyDefeated(); return; }
+          showEvolutionThen(then);
         });
       });
     });
   }
 
-  function doDefend(half, prefix) {
+  function doDefend(half, prefix, then) {
+    then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
     battle.shield = half ? 1 - CFG.DEFEND_REDUCTION_HALF : 1 - CFG.DEFEND_REDUCTION;
-    battle.focus = Math.min(3, battle.focus + CFG.DEFEND_FOCUS_GAIN); // 專注最多累積 3
+    battle.focus = Math.min(3, battle.focus + CFG.DEFEND_FOCUS_GAIN + (hasRelic("focus_band") ? 1 : 0));
+    battle.pStages.def = clamp((battle.pStages.def || 0) + 1, -6, 6);
     window.SFX.play("shield");
     shieldFx();
     updateHuds();
-    say(prefix + SPECIES[activeMon().sid].name + " 舉起護盾！" +
-      (half ? "這回合受到的傷害減少 25%。" : "這回合受到的傷害減少一半。") + "並獲得專注，下次攻擊更強！", function () {
-      showEvolutionThen(function () { enemyTurn(); });
+    say(prefix + SPECIES[activeMon().sid].name + " 舉起護盾！防禦階級＋1！" +
+      (half ? "這回合受到的傷害減少 25%。" : "這回合受到的傷害減少一半。"), function () {
+      showEvolutionThen(then);
     });
   }
 
-  function doHeal(factor, prefix, subject) {
+  function doHeal(factor, prefix, subject, then) {
+    then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
     var m = activeMon();
-    var ratio = CFG.HEAL_RATIO + (subject === "chinese" ? CFG.WATER_HEAL_BONUS : 0);
+    var ratio = CFG.HEAL_RATIO + (subject === "chinese" ? CFG.WATER_HEAL_BONUS : 0) + ((subject === "chinese" && hasRelic("chi_badge")) ? 0.15 : 0);
     var amount = Math.max(1, Math.round(maxHp(m) * ratio * factor));
     var before = m.hp;
     m.hp = Math.min(maxHp(m), m.hp + amount);
@@ -1063,54 +2228,252 @@
     setTimeout(updateHuds, 300);
     say(prefix + SPECIES[m.sid].name + " 回復了 " + healed + " 點 HP！" +
       (subject === "chinese" ? "（國語水屬性加成）" : ""), function () {
-      showEvolutionThen(function () { enemyTurn(); });
+      showEvolutionThen(then);
     });
   }
 
-  function doCapture(half, prefix) {
-    var success = !half || Math.random() < CFG.SECOND_TRY_CAPTURE_RATE;
+  function doCapture(half, prefix, then) {
+    then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
+    var ballKey = battle.ballKey || "poke";
+    var chance = battle.precomputedCatch != null ? battle.precomputedCatch : catchChancePercent(ballKey);
+    if (half) chance *= CFG.SECOND_TRY_CAPTURE_RATE;
+    var success = Math.random() < chance;
     window.SFX.play("capture");
     captureFx().then(function () {
       if (success) {
         window.SFX.play("caught");
         var e = battle.enemy;
         var em0 = $("#enemy-mon"); if (em0) em0.classList.add("fainted");
-        var mon = { uid: state.nextUid++, sid: e.sid, level: e.level, hp: Math.max(1, e.hp) };
-        if (mon.hp > maxHp(mon)) mon.hp = maxHp(mon);
+        var mon = makeMon(e.sid, e.level);
+        mon.iv = e.iv ? deepClone(e.iv) : mon.iv;
+        mon.nature = e.nature || mon.nature;
+        mon.hp = Math.max(1, Math.min(maxHp(mon), e.hp || 1));
         var where = addCaught(mon);
         checkEvolutions();
+        // 捕捉成功：視為這隻被收服，移出波次勝利條件——直接清關該波並視同擊敗
+        var gold = calcMonsterGold(e);
+        state.gold += gold;
+        battle.goldEarned += gold;
         battle.over = true;
-        var msg = (half ? "險勝收服！" : "收服成功！") + SPECIES[e.sid].name + " 成為你的夥伴了！" +
+        var msg = (half ? "險勝收服！" : "收服成功！") + SPECIES[e.sid].name + " 成為你的夥伴了！（🪙 +" + gold + "）" +
           (where === "box" ? "隊伍已滿，已送到保管箱。" : "已加入隊伍。");
         say(msg, function () {
-          showEvolutionThen(function () { clearFloor(true); });
+          // 捕捉後跳過剩餘波次？較合理：收服當前這隻後若還有下一隻就繼續
+          battle.over = false;
+          showEvolutionThen(function () { advanceWaveOrWin(true); });
         });
       } else {
         window.SFX.play("flee");
-        say("可惜！第二次才答對，" + SPECIES[battle.enemy.sid].name + " 掙脫了捕捉球！（第二次答對的捕捉成功率為 60%）", function () {
-          showEvolutionThen(function () { enemyTurn(); });
+        say("可惜！" + SPECIES[battle.enemy.sid].name + " 掙脫了！（成功率約 " + Math.round(chance * 100) + "%）", function () {
+          showEvolutionThen(then);
         });
       }
     });
   }
 
+  function doTactic(factor, prefix, subj, then) {
+    then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
+    var t = D.TACTICS.filter(function (x) { return x.id === battle.tactic; })[0];
+    if (!t) { then(); return; }
+    var m = activeMon(), e = battle.enemy;
+    if (t.priority > 0) {
+      say(prefix + "先制出手！使用「" + t.name + "」！", function () { applyTactic(t, factor, subj, then); });
+    } else {
+      say(prefix + SPECIES[m.sid].name + " 使用「" + t.name + "」！", function () { applyTactic(t, factor, subj, then); });
+    }
+  }
+
+  function applyTactic(t, factor, subj, then) {
+    var m = activeMon(), e = battle.enemy;
+    if (t.kind === "attack") {
+      var attEl = subj.element;
+      var ef = effectiveness(attEl, typesOf(e));
+      var stab = hasSTAB(m, attEl);
+      var power = t.power || CFG.QUICK_STRIKE_POWER;
+      var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4)
+        * ef.mult * factor * power * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
+      dmg = Math.max(1, Math.round(dmg));
+      e.hp = Math.max(0, e.hp - dmg);
+      window.SFX.play("attack");
+      animateAttack(attEl, "enemy", ef.mult > 1).then(function () {
+        updateHuds();
+        say("先制攻擊造成 " + dmg + " 點傷害！" + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
+          if (e.hp <= 0) { onEnemyDefeated(); return; }
+          showEvolutionThen(then);
+        });
+      });
+      return;
+    }
+    if (t.kind === "guard") {
+      battle.shield = 1 - CFG.DEFEND_REDUCTION;
+      battle.protect = true;
+      battle.pStages.def = clamp((battle.pStages.def || 0) + 1, -6, 6);
+      window.SFX.play("shield"); shieldFx(); updateHuds();
+      say("快速防禦！防禦階級＋1，本回合減傷！", function () { showEvolutionThen(then); });
+      return;
+    }
+    if (t.kind === "buff") {
+      Object.keys(t.stage || {}).forEach(function (k) {
+        battle.pStages[k] = clamp((battle.pStages[k] || 0) + t.stage[k], -6, 6);
+      });
+      updateHuds();
+      window.SFX.play("heal");
+      say("能力上升了！", function () { showEvolutionThen(then); });
+      return;
+    }
+    if (t.kind === "status") {
+      if (e.status) {
+        say("對手已經有異常狀態了……", function () { showEvolutionThen(then); });
+        return;
+      }
+      e.status = t.status;
+      if (t.status === "sleep") e.sleepTurns = CFG.SLEEP_TURNS_MIN + randInt(CFG.SLEEP_TURNS_MAX - CFG.SLEEP_TURNS_MIN + 1);
+      updateHuds();
+      window.SFX.play("shield");
+      say("對手陷入了「" + statusName(t.status) + "」狀態！", function () { showEvolutionThen(then); });
+      return;
+    }
+    then();
+  }
+
+  function calcMonsterGold(enemy) {
+    var floorNum = battle.floor || 1;
+    var g = CFG.GOLD_FLOOR_BASE + enemy.level * CFG.GOLD_PER_LEVEL + Math.min(floorNum, 40) * 2;
+    if (SPECIES[enemy.sid].line === "boss" || battle.boss) g = Math.round(g * CFG.GOLD_BOSS_MULT);
+    if (enemy._elite) g = Math.round(g * 1.5);
+    if (enemy._burnElite) g = Math.round(g * 1.2);
+    if (typeof hasRelic === "function" && hasRelic("gold_watch")) g = Math.round(g * 1.25);
+    return Math.max(10, Math.round(g));
+  }
+
+  function onEnemyDefeated() {
+    var e = battle.enemy;
+    var em = $("#enemy-mon"); if (em) em.classList.add("fainted");
+    window.SFX.play("faint");
+    var gold = calcMonsterGold(e);
+    state.gold += gold;
+    battle.goldEarned += gold;
+    // EV
+    grantEV(activeMon(), SPECIES[e.sid].evYield);
+    if (hasRelic("gauntlet_band") && battle.waves.length > 1) {
+      var am = activeMon();
+      if (am && am.hp > 0) {
+        var heal = Math.max(1, Math.round(maxHp(am) * 0.10));
+        am.hp = Math.min(maxHp(am), am.hp + heal);
+        updateHuds();
+      }
+    }
+    say(SPECIES[e.sid].name + " 被打倒了！🪙 +" + gold, function () {
+      showEvolutionThen(function () { advanceWaveOrWin(false); });
+    });
+  }
+
+  function advanceWaveOrWin(fromCapture) {
+    if (battle.waveIndex < battle.waves.length - 1) {
+      battle.waveIndex++;
+      battle.enemy = battle.waves[battle.waveIndex];
+      battle.eStages = { atk: 0, def: 0, spd: 0 };
+      battle.shield = 0;
+      battle.protect = false;
+      var em = $("#enemy-mon");
+      if (em) { em.classList.remove("fainted"); mountSprite(em, SPECIES[battle.enemy.sid].sprite, 5); }
+      updateHuds();
+      var isBossNow = battle.boss && battle.waveIndex === battle.waves.length - 1;
+      say("下一隻出現了！第 " + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻——" +
+        (isBossNow ? "頭目 " : "") + SPECIES[battle.enemy.sid].name + "！", function () {
+        showCommands();
+      });
+      save();
+      return;
+    }
+    // 全波次勝利
+    var bonus = battle.waves.length > 1 ? CFG.GOLD_GAUNTLET_BONUS * (battle.tier) : 0;
+    if (battle.firstTryBonus) {
+      state.gold += battle.firstTryBonus;
+      battle.goldEarned += battle.firstTryBonus;
+    }
+    if (bonus) {
+      state.gold += bonus;
+      battle.goldEarned += bonus;
+    }
+    winBattle();
+  }
+
   /* ---------- 敵方回合 ---------- */
   function enemyTurn() {
     if (!battle || battle.over) return;
+    if (battle.enemy.hp <= 0) { onEnemyDefeated(); return; }
+    doEnemyAttack(function () {
+      if (!battle || battle.over) return;
+      if (activeMon().hp <= 0) afterFaint();
+      else endOfTurnEffects(function () { showCommands(); });
+    }, false);
+  }
+
+  function doEnemyAttack(then, skipStatusDot) {
     var e = battle.enemy, m = activeMon();
-    if (e.hp <= 0) { winBattle(); return; }
-    var esp = SPECIES[e.sid];
-    var attEl = elementOfSpecies(e.sid);
-    var defEl = elementOfSpecies(m.sid);
-    var ef = effectiveness(attEl, defEl);
-    var strong = battle.boss && Math.random() < 0.3;
-    var dmg = (atkOf(e) * 1.25 + 3 - defOf(m) * 0.4) * ef.mult * (strong ? 1.4 : 1) * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
+    // 睡眠
+    if (e.status === "sleep") {
+      e.sleepTurns = (e.sleepTurns || 1) - 1;
+      if (e.sleepTurns <= 0) {
+        e.status = null;
+        say(SPECIES[e.sid].name + " 醒過來了！", function () { doEnemyAttack(then, skipStatusDot); });
+        return;
+      }
+      say(SPECIES[e.sid].name + " 正在睡覺……", function () { then(); });
+      return;
+    }
+    // 麻痺
+    if (e.status === "para" && Math.random() < CFG.PARA_FULL_CHANCE) {
+      say(SPECIES[e.sid].name + " 麻痺了，無法動彈！", function () { then(); });
+      return;
+    }
+
+    // 偶爾上狀態／降能力（頭目較常）
+    var isBossNow = battle.boss && battle.waveIndex === battle.waves.length - 1;
+    var statusChance = (isBossNow ? 0.28 : 0.12) * (hasRelic("status_bell") ? 0.5 : 1);
+    if (Math.random() < statusChance && !m.status) {
+      var st = pick(["burn", "para", "poison", "sleep"]);
+      m.status = st;
+      if (st === "sleep") m.sleepTurns = CFG.SLEEP_TURNS_MIN + randInt(2);
+      updateHuds();
+      say(SPECIES[e.sid].name + " 的特技讓 " + SPECIES[m.sid].name + " 陷入「" + statusName(st) + "」！", function () {
+        then();
+      });
+      return;
+    }
+    if (Math.random() < (isBossNow ? 0.2 : 0.08)) {
+      var key = pick(["atk", "def", "spd"]);
+      battle.pStages[key] = clamp((battle.pStages[key] || 0) - 1, -6, 6);
+      updateHuds();
+      var nm = { atk: "攻擊", def: "防禦", spd: "速度" };
+      say(SPECIES[e.sid].name + " 削弱了你的" + nm[key] + "！", function () { then(); });
+      return;
+    }
+
+    // 玩家睡眠則跳過被打？不——敵人仍可打睡眠中的玩家
+    if (m.status === "sleep") {
+      // 玩家睡中仍會被打
+    }
+
+    var attEl = primaryElement(e.sid);
+    var ef = effectiveness(attEl, typesOf(m));
+    var strong = isBossNow && Math.random() < 0.3;
+    var dmg = (battleAtk(e, battle.eStages) * 1.25 + 3 - battleDef(m, battle.pStages) * 0.4)
+      * ef.mult * (strong ? 1.4 : 1) * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
     var shielded = battle.shield;
     if (shielded) dmg = dmg * (1 - shielded);
+    if (battle._socGuard) { dmg *= 0.85; battle._socGuard = false; }
     dmg = Math.max(1, Math.round(dmg));
     m.hp = Math.max(0, m.hp - dmg);
+    if (m.hp <= 0 && hasRelic("second_wind") && !battle.secondWindUsed) {
+      m.hp = 1;
+      battle.secondWindUsed = true;
+      toast("再起之證發動！以 1 HP 撐住！");
+    }
     battle.shield = 0;
-    say(esp.name + (strong ? " 使出強力攻擊！" : " 發動攻擊！"), function () {
+    battle.protect = false;
+    say(SPECIES[e.sid].name + (strong ? " 使出強力攻擊！" : " 發動攻擊！"), function () {
       animateAttack(attEl, "player", ef.mult > 1).then(function () {
         updateHuds();
         if (m.hp <= 0) {
@@ -1119,11 +2482,40 @@
         }
         say(SPECIES[m.sid].name + " 受到 " + dmg + " 點傷害！" + (shielded ? "（防禦減傷）" : "") + (ef.label ? " " + ef.label : ""), function () {
           updateHuds();
-          if (m.hp <= 0) afterFaint();
-          else showCommands();
+          then();
         });
       });
     });
+  }
+
+  function endOfTurnEffects(then) {
+    var msgs = [];
+    function dot(mon, label, ratio) {
+      if (!mon || mon.hp <= 0) return;
+      var d = Math.max(1, Math.round(maxHp(mon) * ratio));
+      mon.hp = Math.max(0, mon.hp - d);
+      msgs.push(SPECIES[mon.sid].name + " 因" + label + "失去了 " + d + " 點 HP！");
+    }
+    var m = activeMon(), e = battle.enemy;
+    if (m.status === "burn") dot(m, "灼傷", CFG.BURN_DOT); // player burn
+    if (m.status === "poison") dot(m, "中毒", CFG.POISON_DOT);
+    if (e.status === "burn") dot(e, "灼傷", CFG.BURN_DOT * (hasRelic("burn_sigil") ? 1.5 : 1));
+    if (e.status === "poison") dot(e, "中毒", CFG.POISON_DOT);
+    // 玩家睡眠倒數
+    if (m.status === "sleep") {
+      m.sleepTurns = (m.sleepTurns || 1) - 1;
+      if (m.sleepTurns <= 0) { m.status = null; msgs.push(SPECIES[m.sid].name + " 醒過來了！"); }
+    }
+    updateHuds();
+    if (e.hp <= 0) { onEnemyDefeated(); return; }
+    if (m.hp <= 0) { afterFaint(); return; }
+    if (!msgs.length) { then(); return; }
+    var i = 0;
+    function next() {
+      if (i >= msgs.length) { then(); return; }
+      say(msgs[i++], next);
+    }
+    next();
   }
 
   function afterFaint() {
@@ -1134,7 +2526,6 @@
     });
   }
 
-  /* ---------- 換夥伴 ---------- */
   function openSwitch(forced) {
     battle.phase = "switch";
     var bb = $("#battle-bottom");
@@ -1159,6 +2550,8 @@
         pm.classList.remove("fainted");
         mountSprite(pm, SPECIES[m.sid].sprite, 6, { flip: true });
         battle.shield = 0;
+        battle.protect = false;
+        battle.pStages = { atk: 0, def: 0, spd: 0 }; // 換下場重置能力階級
         updateHuds();
         showMessageBox("");
         if (forced) {
@@ -1171,61 +2564,89 @@
     });
     if (!forced) {
       var back = document.createElement("button");
-      back.className = "btn switch-item";
-      back.id = "switch-back";
-      back.innerHTML = "<b>◀ 返回</b>";
-      back.onclick = function () { showCommands(); };
+      back.className = "btn"; back.textContent = "返回";
+      back.onclick = function () { window.SFX.play("cursor"); showCommands(); };
       list.appendChild(back);
-    } else {
-      list.insertAdjacentHTML("afterbegin", '<div class="pxbox" style="grid-column:1/-1;padding:6px 10px;font-weight:700">選擇下一隻出戰的夥伴！</div>');
     }
-  }
-
-  /* ---------- 勝負 ---------- */
-  function markCleared() {
-    if (state.clearedFloors.indexOf(battle.floor) < 0) state.clearedFloors.push(battle.floor);
-    if (battle.floor >= state.unlockedFloor && battle.floor < CFG.TOTAL_FLOORS) state.unlockedFloor = battle.floor + 1;
-    if (battle.floor === CFG.TOTAL_FLOORS) state.champion = true;
   }
 
   function winBattle() {
     battle.over = true;
-    var em = $("#enemy-mon"); if (em) em.classList.add("fainted");
-    window.SFX.play("win");
-    say(SPECIES[battle.enemy.sid].name + " 倒下了！", function () { clearFloor(false); });
-  }
-
-  function clearFloor(byCapture) {
-    markCleared();
     state.battlesWon++;
-    // 勝利經驗：隊伍等級提升
-    state.party.forEach(function (m) {
-      m.level = Math.min(30, m.level + (battle.boss ? 2 : 1));
-      if (m.hp > maxHp(m)) m.hp = maxHp(m);
-    });
-    battle.over = true;
-    save();
     var floor = battle.floor;
-    var isFinal = floor === CFG.TOTAL_FLOORS;
+    var climbNode = battle.climbNodeId ? findClimbNode(battle.climbNodeId) : null;
+
+    // legacy floor tracking (compat)
+    if (!climbNode) {
+      if (state.clearedFloors.indexOf(floor) < 0) state.clearedFloors.push(floor);
+      if (floor >= state.unlockedFloor && floor < CFG.TOTAL_FLOORS) state.unlockedFloor = floor + 1;
+      if (floor === CFG.FINAL_BOSS_FLOOR) state.champion = true;
+      if (floor === CFG.HIDDEN_BOSS_FLOOR) state.legend = true;
+    }
+
+    // climb rewards
+    if (climbNode) {
+      if (climbNode.type === "elite" || climbNode.type === "burn_elite") {
+        var rng = window.Climb.mulberry32((state.climbSeed || 1) ^ state.battlesWon * 13);
+        var rid = window.Climb.randomRelicId(rng, state.relics);
+        grantRelic(rid);
+      }
+      if (climbNode.type === "burn_elite") {
+        state.climbKeys = (state.climbKeys || 0) + 1;
+        toast("獲得火焰鑰匙！🔥 目前 " + state.climbKeys + " 把");
+      }
+    }
+
+    // 小幅升級出戰精靈
+    var m = activeMon();
+    if (m && m.hp > 0 && m.level < 20) {
+      var ratio = m.hp / maxHp(m);
+      m.level += 1;
+      m.hp = Math.max(1, Math.round(maxHp(m) * ratio));
+      if (hasRelic("xp_stone") && Math.random() < 0.4 && m.level < 20) {
+        ratio = m.hp / maxHp(m);
+        m.level += 1;
+        m.hp = Math.max(1, Math.round(maxHp(m) * ratio));
+        toast("雙倍經驗石發動！再升 1 級！");
+      }
+    }
+    window.SFX.play("win");
+    save();
+    var title = "戰鬥勝利！";
+    if (climbNode && climbNode.type === "boss") {
+      if (state.climbAct === 4) title = "👑 全科大師・傳說誕生！";
+      else if (state.climbAct === 3) title = "征服第三幕！";
+      else title = "本幕頭目打倒！";
+    } else if (floor === CFG.HIDDEN_BOSS_FLOOR) title = "👑 全科大師・傳說誕生！";
+    else if (battle.boss && floor === CFG.FINAL_BOSS_FLOOR) title = "征服地下城！";
+
     var ov = document.createElement("div");
     ov.className = "overlay-full";
-    ov.id = "result-overlay";
-    var nextText = floor < CFG.TOTAL_FLOORS ? "解鎖了第 " + (floor + 1) + " 層！" : "";
-    ov.innerHTML =
-      "<h2>" + (isFinal ? "地下城征服！" : byCapture ? "收服成功！" : "第 " + floor + " 層 通過！") + "</h2>" +
-      '<div id="result-sprite"></div>' +
-      '<div class="result-stats">答對 ' + battle.stats.correct + " 題　答錯 " + battle.stats.wrong + " 次<br>" +
-      "夥伴等級提升！" + (nextText ? "<br>" + nextText : "") +
-      (isFinal ? "<br>你打敗了最終頭目，成為知識地下城的冠軍！<br>還可以繼續探索、收服更多精靈。" : "") + "</div>" +
+    ov.id = "win-overlay";
+    ov.innerHTML = "<h2>" + title + "</h2>" +
+      '<div id="win-sprite"></div>' +
+      '<div class="result-stats">打倒 ' + battle.waves.length + " 隻　答對 " + battle.stats.correct + " 題　答錯 " + battle.stats.wrong +
+      " 題<br>本場金幣 🪙 +" + battle.goldEarned + "（持有 " + state.gold + "）" +
+      (climbNode && climbNode.type === "burn_elite" ? "<br>🔥 火焰鑰匙 +1" : "") +
+      "</div>" +
       evoSummaryHtml() +
-      '<button class="btn btn-primary" id="result-ok">回到營地</button>';
+      '<button class="btn btn-primary" id="result-ok">繼續前進</button>';
     screenEl.appendChild(ov);
-    mountSprite($("#result-sprite"), SPECIES[battle.enemy.sid].sprite, 4);
+    $("#win-sprite").appendChild(spriteEl(SPECIES[activeMon().sid].sprite, 5));
     $("#result-ok").onclick = function () {
       window.SFX.play("select");
+      var node = climbNode;
       battle = null;
-      selectedFloor = Math.min(CFG.TOTAL_FLOORS, state.unlockedFloor);
-      renderHub();
+      if (node) {
+        completeClimbNode(node, {
+          message: node.type === "boss"
+            ? (state.climbAct === 4 ? "你征服了終幕！" : ("第 " + state.climbAct + " 幕通關！可進入下一幕。"))
+            : null
+        });
+      } else {
+        selectedFloor = Math.min(CFG.TOTAL_FLOORS, state.unlockedFloor);
+        renderHub();
+      }
     };
     $("#result-ok").focus();
   }
@@ -1248,19 +2669,110 @@
     ov.id = "lose-overlay";
     ov.innerHTML = "<h2>挑戰失敗……</h2>" +
       '<div id="lose-sprite"></div>' +
-      '<div class="result-stats">所有夥伴都累倒了。<br>回到營地休息，複習錯題筆記後再挑戰吧！<br>答對 ' + battle.stats.correct + " 題</div>" +
+      '<div class="result-stats">所有夥伴都累倒了。<br>回到營地休息，複習錯題筆記後再挑戰吧！<br>答對 ' + battle.stats.correct + " 題　本場金幣 🪙 +" + battle.goldEarned + "</div>" +
       '<button class="btn btn-primary" id="lose-ok">回到營地</button>';
     screenEl.appendChild(ov);
-    var ls = spriteEl("trainer", 4);
-    $("#lose-sprite").appendChild(ls);
+    $("#lose-sprite").appendChild(spriteEl("trainer", 4));
     $("#lose-ok").onclick = function () {
-      state.party.concat(state.box).forEach(function (m) { m.hp = maxHp(m); });
+      state.party.concat(state.box).forEach(function (m) { m.hp = maxHp(m); m.status = null; m.sleepTurns = 0; });
       battle = null;
       renderHub("大家休息好了，HP 全部回復！");
     };
   }
 
+  /* ======================= 五科全能進度 ======================= */
+  function maxedSubjectsMap() {
+    var map = { math: false, chinese: false, english: false, science: false, social: false };
+    allOwned().forEach(function (m) {
+      var sp = SPECIES[m.sid];
+      if (sp && sp.line !== "boss" && !sp.evolvesTo) {
+        map[sp.subject] = true;
+      }
+    });
+    return map;
+  }
+  function maxedSubjectCount() {
+    var map = maxedSubjectsMap();
+    return D.SUBJECT_ORDER.filter(function (s) { return map[s]; }).length;
+  }
+  function hiddenBossUnlocked() {
+    // 舊樓層模式相容；終幕以 finaleUnlockedFor（含鑰匙）為準
+    return finaleUnlockedFor(state);
+  }
+  function hiddenBossTrackerHtml() {
+    var map = maxedSubjectsMap();
+    var cnt = maxedSubjectCount();
+    var f10 = state.clearedFloors.indexOf(CFG.FINAL_BOSS_FLOOR) >= 0;
+    var badges = D.SUBJECT_ORDER.map(function (s) {
+      var ok = map[s];
+      return '<span class="tag" style="background:' + (ok ? SUBJECTS[s].color : "#cfcaba") + ';opacity:' + (ok ? "1" : "0.65") + '">' +
+        (ok ? "★" : "○") + SUBJECTS[s].name + "</span>";
+    }).join(" ");
+    var status = hiddenBossUnlocked()
+      ? '<span style="color:#2f7d3a;font-weight:900">✔ 已解鎖！可挑戰第 11 層「全知星龍」</span>'
+      : "條件：" + (f10 ? "✔" : "○") + "通過第10層 ＋ " + cnt + "/5 科精靈達頂級進化";
+    return '<div style="margin-top:6px;padding-top:6px;border-top:2px dashed #c9bd97;font-size:12px">' +
+      "<b>👑 隱藏大魔王解鎖進度（" + cnt + "/5 科頂級）</b>" +
+      '<div style="display:flex;flex-wrap:wrap;gap:4px;margin:4px 0">' + badges + "</div>" +
+      "<div>" + status + "</div></div>";
+  }
+
+  function subjectMasteryLevel(count) {
+    var th = CFG.MASTERY_THRESHOLDS || [10, 25, 50, 80];
+    var lv = 0;
+    for (var i = 0; i < th.length; i++) if (count >= th[i]) lv = i + 1;
+    return lv;
+  }
+  function allSubjectCounts() {
+    var o = {};
+    D.SUBJECT_ORDER.forEach(function (s) { o[s] = state.subjectCorrect[s] || 0; });
+    return o;
+  }
+  function balancedMasteryRank() {
+    // 五科都達到的最低門檻等級（0–4）
+    var min = 99;
+    D.SUBJECT_ORDER.forEach(function (s) {
+      var lv = subjectMasteryLevel(state.subjectCorrect[s] || 0);
+      if (lv < min) min = lv;
+    });
+    return min === 99 ? 0 : min;
+  }
+  function masteryBonusMult() {
+    var rank = balancedMasteryRank();
+    return 1 + rank * (CFG.MASTERY_BONUS_PER_RANK || 0.04);
+  }
+  function masteryRankName(rank) {
+    return ["新手", "五科入門", "五科均衡", "五科精通", "全能訓練家"][rank] || "新手";
+  }
+  function weakestSubjects(n) {
+    n = n || 2;
+    return D.SUBJECT_ORDER.slice().sort(function (a, b) {
+      return (state.subjectCorrect[a] || 0) - (state.subjectCorrect[b] || 0);
+    }).slice(0, n);
+  }
+  function fiveSubjectProgressHtml() {
+    var rank = balancedMasteryRank();
+    var th = CFG.MASTERY_THRESHOLDS || [10, 25, 50, 80];
+    var nextNeed = rank < th.length ? th[rank] : th[th.length - 1];
+    var rows = D.SUBJECT_ORDER.map(function (s) {
+      var c = state.subjectCorrect[s] || 0;
+      var lv = subjectMasteryLevel(c);
+      var pct = Math.min(100, Math.round(c / nextNeed * 100));
+      return '<div style="display:grid;grid-template-columns:5.5em 1fr 3.2em;gap:6px;align-items:center;margin:3px 0">' +
+        '<span style="font-weight:800;font-size:13px">' + SUBJECTS[s].name + "</span>" +
+        '<div class="evo-bar"><i style="width:' + pct + '%;background:' + SUBJECTS[s].color + '"></i></div>' +
+        '<span style="font-size:12px;font-weight:700">' + c + "題</span></div>";
+    }).join("");
+    var weak = weakestSubjects(2).map(function (s) { return SUBJECTS[s].name; }).join("、");
+    return '<div class="pxbox" style="padding:8px;margin-top:8px" id="five-subject-box">' +
+      "<b>五科進度・" + masteryRankName(rank) + "</b>" +
+      '<span class="talent-badge" style="margin-left:6px">全體能力 ×' + masteryBonusMult().toFixed(2) + "</span>" +
+      "<div style='font-size:12px;color:#5a5548;margin:4px 0'>五科都練到下一個門檻（每人至少 " + nextNeed + " 題答對）會再變強！現在較少練：" + weak + "</div>" +
+      rows + "</div>";
+  }
+
   /* ---------- 動畫特效 ---------- */
+/* ---------- 動畫特效 ---------- */
   function fxCanvas() {
     var layer = $("#fx-layer"), c = $("#fx");
     if (!c) return null;
@@ -1420,6 +2932,7 @@
     });
   }
 
+  
   /* ======================= 鍵盤 ======================= */
   document.addEventListener("keydown", function (ev) {
     var k = ev.key;
@@ -1428,19 +2941,19 @@
       return;
     }
     if ($("#evo-overlay")) {
-      if (k === "Enter" || k === " ") { ev.preventDefault(); $("#evo-ok").click(); }
+      if (k === "Enter" || k === " ") { ev.preventDefault(); var eo = $("#evo-ok"); if (eo) eo.click(); }
       return;
     }
     if (view === "battle" && battle) {
       if (battle.phase === "message" && (k === "Enter" || k === " ")) { ev.preventDefault(); advanceMessage(); return; }
-      if (battle.phase === "explain" && (k === "Enter" || k === " ")) { ev.preventDefault(); var eo = $("#explain-ok"); if (eo) eo.click(); return; }
+      if (battle.phase === "explain" && (k === "Enter" || k === " ")) { ev.preventDefault(); var eok = $("#explain-ok"); if (eok) eok.click(); return; }
       if (battle.phase === "quiz" && /^[1-4]$/.test(k)) {
         var ob = $("#opt-" + (parseInt(k, 10) - 1));
         if (ob && !ob.disabled) ob.click();
         return;
       }
-      if (battle.phase === "command" && /^[1-5]$/.test(k)) {
-        var map = { 1: "cmd-attack", 2: "cmd-defend", 3: "cmd-heal", 4: "cmd-capture", 5: "cmd-switch" };
+      if (battle.phase === "command" && /^[1-7]$/.test(k)) {
+        var map = { 1: "cmd-attack", 2: "cmd-defend", 3: "cmd-heal", 4: "cmd-tactic", 5: "cmd-item", 6: "cmd-capture", 7: "cmd-switch" };
         var cb = $("#" + map[k]);
         if (cb && !cb.disabled) cb.click();
         return;
@@ -1464,7 +2977,11 @@
   window.GameDebug = {
     getState: function () { return state; },
     getBattle: function () { return battle; },
-    getView: function () { return view; }
+    getView: function () { return view; },
+    mastery: function () { return { counts: allSubjectCounts(), rank: balancedMasteryRank(), mult: masteryBonusMult(), maxed: maxedSubjectsMap(), hiddenUnlocked: hiddenBossUnlocked() }; },
+    climb: function () { return { act: state && state.climbAct, keys: state && state.climbKeys, relics: state && state.relics, available: state && state.climbAvailable, path: state && state.climbPath, finale: state && finaleUnlockedFor(state) }; },
+    genMap: function (seed, act) { return window.Climb.generateAct(seed, act); },
+    validateMap: function (seed, act) { return window.Climb.validateAct(window.Climb.generateAct(seed, act)); }
   };
   renderTitle();
 })();
