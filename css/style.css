@@ -557,3 +557,152 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; }
 }
+
+
+/* ======================= v2：金幣／商店／狀態／培育／波次 ======================= */
+.gold-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: #3a2f12; color: #ffd84a; border: 2px solid #ffd84a;
+  padding: 2px 10px; font-weight: 900; font-family: var(--font-pixel); font-size: 14px;
+  border-radius: 999px;
+}
+.wave-banner {
+  position: absolute; left: 50%; top: 36px; transform: translateX(-50%);
+  z-index: 5; background: #2f3a5c; color: #ffd84a; border: 3px solid #fdf6dc;
+  padding: 2px 12px; font-weight: 900; font-size: 14px; letter-spacing: 1px;
+}
+.stage-pill, .status-pill {
+  display: inline-block; font-size: 12px; font-weight: 900; padding: 1px 6px;
+  border: 2px solid #1d1d1d; margin-right: 3px; border-radius: 4px;
+}
+.stage-pill.up { background: #a8dca0; }
+.stage-pill.down { background: #e8a39a; }
+.status-pill.burn { background: #f4a060; }
+.status-pill.para { background: #f2e06a; }
+.status-pill.poison { background: #c090e0; color: #fff; }
+.status-pill.sleep { background: #a0c0f0; }
+.status-pill.protect { background: #9fd0f0; }
+
+.cmd-grid.v2 { grid-template-columns: 1fr 1fr 1fr; }
+.cmd-grid.v2 .cmd-switch { grid-column: auto; }
+.cmd-grid.v2 .cmd-tactic { background: #d8c0f0; box-shadow: inset 0 -4px 0 #9060b8, inset 0 3px 0 #f2e8ff, 2px 2px 0 rgba(0,0,0,0.35); }
+.cmd-grid.v2 .cmd-item { background: #f0d8a8; box-shadow: inset 0 -4px 0 #b89858, inset 0 3px 0 #fff4d8, 2px 2px 0 rgba(0,0,0,0.35); }
+
+.quiz-helpers {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+}
+.quiz-helpers .btn { font-size: 14px; min-height: 36px; }
+.opt.cut {
+  background: #cfcaba !important; color: #7a7668 !important;
+  text-decoration: line-through; opacity: 0.7;
+}
+.hint-box {
+  background: #fff4c8; border: 2px dashed #c79a22; padding: 6px 8px;
+  font-size: 14px; font-weight: 700; color: #6a4a10; margin-top: 4px;
+}
+
+.shop-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.shop-item {
+  display: grid; grid-template-columns: 1fr auto; gap: 6px 10px;
+  border: 3px solid #2a2f45; background: #fffdf2; padding: 8px 10px; text-align: left;
+}
+.shop-item .si-name { font-weight: 900; font-size: 16px; }
+.shop-item .si-desc { font-size: 13px; color: var(--ink-soft); grid-column: 1 / -1; }
+.shop-item .si-price { font-family: var(--font-pixel); color: #8a6410; font-weight: 900; align-self: center; }
+.shop-bal { font-weight: 900; margin-bottom: 8px; }
+
+.detail-grid {
+  display: grid; grid-template-columns: 90px 1fr; gap: 10px; align-items: start;
+}
+.detail-stats { font-size: 14px; line-height: 1.55; }
+.detail-stats table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.detail-stats th, .detail-stats td { border: 2px solid #c9bd97; padding: 3px 6px; text-align: left; }
+.detail-stats th { background: #efe6c8; width: 4.5em; }
+.iv-v { color: #c79a22; font-weight: 900; }
+.talent-badge {
+  display: inline-block; background: #2f3a5c; color: #ffd84a;
+  padding: 2px 8px; font-weight: 900; font-size: 13px; margin-left: 4px;
+}
+.type-badges { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
+.catch-chance {
+  font-size: 13px; font-weight: 800; color: #2f6e22; margin-top: 4px;
+}
+.item-list, .tactic-list { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.item-list .btn, .tactic-list .btn { text-align: left; font-size: 15px; min-height: 44px; }
+.log-badge {
+  display: inline-block; background: #ffd84a; color: #3a2f12;
+  font-size: 12px; font-weight: 900; padding: 1px 6px; margin-left: 4px;
+  border: 2px solid #1d1d1d;
+}
+
+
+/* ===== v3 爬塔地圖 ===== */
+.climb-hub .climb-main { grid-template-columns: 1.7fr 1fr; }
+.climb-panel { display: flex; flex-direction: column; min-height: 0; padding: 8px; gap: 6px; }
+.climb-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
+.climb-head h2 { margin: 0; font-size: 18px; }
+.climb-boss-banner {
+  margin-top: 4px; font-size: 13px; font-weight: 700;
+  background: #5a1020; color: #ffe0a0; padding: 4px 8px; border: 2px solid #2a2f45;
+}
+.climb-head-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.climb-map-wrap {
+  flex: 1; min-height: 280px; max-height: min(58vh, 520px);
+  overflow: auto; background: #2a3348; border: 3px solid #1a2030;
+  box-shadow: inset 0 0 0 2px #4a5670;
+  touch-action: pan-x pan-y;
+}
+.climb-map { position: relative; margin: 0 auto; }
+.climb-edges { position: absolute; inset: 0; pointer-events: none; }
+.climb-edge { stroke: #6a7898; stroke-width: 3; }
+.climb-edge.visited { stroke: #e8b93c; stroke-width: 4; }
+.climb-edge.avail { stroke: #9fe07a; stroke-width: 3; stroke-dasharray: 6 4; }
+.climb-node {
+  position: absolute; width: 44px; height: 44px; border-radius: 8px;
+  border: 3px solid #1d2338; background: #4a6a8a; color: #fff;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 800; padding: 0; z-index: 2;
+  box-shadow: 2px 2px 0 #12161f;
+}
+.climb-node .cn-ico { font-size: 16px; line-height: 1; }
+.climb-node .cn-row { font-size: 9px; opacity: 0.85; }
+.climb-node .cn-boss { position: absolute; top: -18px; left: 50%; transform: translateX(-50%);
+  white-space: nowrap; background: #5a1020; padding: 1px 6px; font-size: 10px; border: 2px solid #1d2338; }
+.climb-node .cn-risk { position: absolute; right: -6px; top: -6px; background: #ff6020; color: #fff;
+  font-size: 10px; padding: 1px 4px; border: 2px solid #1d2338; }
+.climb-node.available { outline: 3px solid #9fe07a; cursor: pointer; animation: climb-pulse 1.2s steps(2,end) infinite; }
+.climb-node.selected { outline: 3px solid #ffd84a; background: #6a8aaa; }
+.climb-node.visited { opacity: 0.55; filter: saturate(0.7); }
+.climb-node.here { box-shadow: 0 0 0 3px #ffd84a; }
+.climb-node.dim:disabled { opacity: 0.35; cursor: default; }
+.climb-node.t-elite { background: #8a3030; }
+.climb-node.t-burn_elite { background: #c04810; }
+.climb-node.t-rest { background: #3a7a4a; }
+.climb-node.t-shop { background: #8a6a20; }
+.climb-node.t-treasure { background: #b09020; }
+.climb-node.t-event { background: #5a4a8a; }
+.climb-node.t-boss { background: #5a1020; width: 56px; height: 56px; }
+@keyframes climb-pulse { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+.climb-row-lab {
+  position: absolute; left: 4px; font-size: 11px; color: #c8d0e8; font-weight: 700;
+}
+.climb-legend { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; }
+.climb-legend .leg { display: inline-flex; align-items: center; gap: 3px; }
+.climb-legend i {
+  display: inline-flex; width: 18px; height: 18px; align-items: center; justify-content: center;
+  border: 2px solid #2a2f45; font-style: normal; font-size: 11px; color: #fff;
+}
+.key-chip { background: #5a2030; color: #ffd0a0; border: 2px solid #2a2f45; padding: 2px 8px; font-weight: 800; }
+.relic-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.relic-chip { background: #fbf7e6; border: 3px solid #2a2f45; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+.relic-chip .relic-ico { font-size: 22px; }
+.relic-chip small { color: var(--ink-soft); font-size: 12px; line-height: 1.3; }
+.relic-empty { padding: 12px; color: var(--ink-soft); }
+.finale-tracker { padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.finale-tracker .ok-line { color: var(--ok); font-weight: 800; }
+.rest-choices { display: flex; flex-direction: column; gap: 8px; }
+.hint-inline { font-size: 12px; color: #5d5a50; }
+@media (max-width: 900px) {
+  .climb-hub .climb-main { grid-template-columns: 1fr; }
+  .climb-map-wrap { max-height: 42vh; }
+}
