@@ -46,7 +46,7 @@
     { id: "lucky_clover", name: "幸運四葉草", icon: "🍀", desc: "問號事件更容易遇到好事。", tags: ["event"] },
     { id: "iron_mirror", name: "堅韌護心鏡", icon: "🪞", desc: "每場戰鬥開始獲得一回合 25% 減傷護盾。", tags: ["battle"] },
     { id: "second_wind", name: "再起之證", icon: "♾", desc: "每場戰鬥第一次本應倒下時以 1 HP 撐住。", tags: ["battle"] },
-    { id: "xp_stone", name: "雙倍經驗石", icon: "🪨", desc: "勝利時出戰精靈有 40% 機率再升 1 級。", tags: ["battle"] },
+    { id: "xp_stone", name: "雙倍經驗石", icon: "🪨", desc: "勝利時出戰精靈獲得的經驗值 ＋45%。", tags: ["battle"] },
     { id: "status_bell", name: "寧靜鈴鐺", icon: "🔔", desc: "敵人施加異常狀態機率減半。", tags: ["battle"] },
     { id: "burn_sigil", name: "火焰印記", icon: "🔥", desc: "灼傷傷害＋50%。", tags: ["battle"] },
     { id: "star_scale", name: "星龍鱗片", icon: "✨", desc: "全能力＋8%。", tags: ["finale"] }
@@ -557,23 +557,33 @@
     }
     // early monsters weaker
     var weakPool = row < 5 && nodeType === "monster";
-    return { tier: tier, level: level, waves: waves, weakPool: weakPool, boss: nodeType === "boss" };
+    var doubleChance = 0;
+    if (nodeType !== "boss") {
+      if (nodeType === "burn_elite") doubleChance = act >= 1 ? 0.70 : 0;
+      else if (nodeType === "elite") doubleChance = act >= 2 ? 0.55 : (act >= 1 ? 0.35 : 0);
+      else if (nodeType === "monster") {
+        if (act === 1 && row >= 8) doubleChance = 0.28;
+        else if (act === 2 && row >= 5) doubleChance = 0.38;
+        else if (act >= 3) doubleChance = row >= 4 ? 0.45 : 0.25;
+      }
+    }
+    return { tier: tier, level: level, waves: waves, weakPool: weakPool, boss: nodeType === "boss", doubleChance: doubleChance };
   }
 
   function enemyPools(act, weak) {
-    // reuse existing species ids
+    // v3.4：豐富各幕野生池（保留舊 ID，稀有單階偏後期）
     if (weak) {
       return {
-        1: ["wm1", "wc1", "we1", "ws1", "wo1"],
-        2: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2"],
-        3: ["wm2", "wc2", "we1", "ws1", "wo1"]
+        1: ["wm1", "wc1", "we1", "ws1", "wo1", "ym1", "xc1", "xe1", "xs1", "xo1", "ys1", "zc1", "ze1", "zs1", "yo1"],
+        2: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2", "xm1", "yc1", "ye1", "ys1", "zo1", "zm1"],
+        3: ["wm2", "wc2", "we1", "ws1", "wo1", "xm1", "xc1", "xe2", "xs2", "xo2", "ym2", "zc2"]
       }[act] || ["wm1", "wc1", "we1", "ws1", "wo1"];
     }
     return {
-      1: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2", "wc2"],
-      2: ["wm2", "wc2", "we2", "ws2", "wo2"],
-      3: ["we2", "wo2", "wm2", "ws2", "wc2"],
-      4: ["m3", "c3", "e3", "s3", "o3", "we2", "wo2"]
+      1: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2", "wc2", "xm1", "xc1", "xe1", "xs1", "xo1", "ym1", "yc1", "ye1", "ys1", "yo1", "zm1", "zc1", "ze1", "zs1", "zo1"],
+      2: ["wm2", "wc2", "we2", "ws2", "wo2", "xm2", "xc2", "xe2", "xs2", "xo2", "ym2", "yc2", "ye2", "ys2", "yo2", "zm2", "zc2", "ze2", "zs2", "zo2"],
+      3: ["we2", "wo2", "wm2", "ws2", "wc2", "xm3", "xc3", "xe3", "xs3", "xo3", "ym2", "yc2", "ye2", "ys2", "yo2", "zm2", "zc2", "ze2", "zs2", "zo2", "um1", "uc1", "ue1", "us1", "uo1"],
+      4: ["m3", "c3", "e3", "s3", "o3", "xm3", "xc3", "xe3", "xs3", "xo3", "um1", "uc1", "ue1", "us1", "uo1", "we2", "wo2"]
     }[act] || ["wm2", "wc2", "we2"];
   }
 

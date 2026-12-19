@@ -242,6 +242,7 @@
     if (!m.nature) m.nature = pick(NATURES).id;
     if (m.status === undefined) m.status = null;
     if (m.sleepTurns === undefined) m.sleepTurns = 0;
+    if (typeof m.exp !== "number" || m.exp < 0) m.exp = 0; // v3.4 經驗值，舊存檔預設 0
     // 重新校正 HP 上限（種族值公式）
     var mh = maxHp(m);
     if (m.hp == null || m.hp > mh) m.hp = mh;
@@ -329,19 +330,125 @@
     return 1.0;
   }
 
-  // 寶可夢風格公式（Lv 約 3–20 時數字對小朋友友善）
+  function lineageOf(monOrSid) {
+    var sid = typeof monOrSid === "string" ? monOrSid : (monOrSid && monOrSid.sid);
+    var sp = SPECIES[sid];
+    var id = (sp && sp.lineage) || "tome_balance";
+    var L = (D.LINEAGES && D.LINEAGES[id]) || null;
+    return L || { id: id, name: "均衡成長系", desc: "", growth: { hp: 1, atk: 1, def: 1, spd: 1 } };
+  }
+  function lineageGrowth(mon, stat) {
+    var g = lineageOf(mon).growth || {};
+    var v = g[stat];
+    return typeof v === "number" ? v : 1;
+  }
+  function snapshotStats(mon) {
+    return { hp: calcStat(mon, "hp"), atk: calcStat(mon, "atk"), def: calcStat(mon, "def"), spd: calcStat(mon, "spd") };
+  }
+  function formatStatDelta(before, after) {
+    function d(k, label) {
+      var n = after[k] - before[k];
+      return label + (n >= 0 ? "＋" : "") + n;
+    }
+    return d("hp", "HP ") + "・" + d("atk", "攻 ") + "・" + d("def", "防 ") + "・" + d("spd", "速 ");
+  }
+  function levelUpMon(mon, times) {
+    times = times || 1;
+    if (!mon || mon.level >= 20) return null;
+    var before = snapshotStats(mon);
+    var gained = 0;
+    for (var i = 0; i < times && mon.level < 20; i++) {
+      var ratio = mon.hp / Math.max(1, maxHp(mon));
+      mon.level += 1;
+      mon.hp = Math.max(1, Math.round(maxHp(mon) * ratio));
+      gained++;
+    }
+    if (!gained) return null;
+    var after = snapshotStats(mon);
+    var lin = lineageOf(mon);
+    var nat = natureById(mon.nature);
+    return {
+      mon: mon,
+      gained: gained,
+      before: before,
+      after: after,
+      deltaText: formatStatDelta(before, after),
+      lineageName: lin.name,
+      lineageDesc: lin.desc || "",
+      natureName: nat.name,
+      natureHint: natureHint(nat)
+    };
+  }
+
+  /* ======================= v3.4 經驗值 ======================= */
+  function maxLevel() { return (CFG.EXP && CFG.EXP.MAX_LEVEL) || 20; }
+  function expToNext(level) {
+    // 升到下一級所需經驗：Lv5→6 約 27（2～3 場）、Lv10～14 約 48～65（4～5 場）、Lv15～19 約 69～86（6～8 場）
+    if (level >= maxLevel()) return 0;
+    return Math.round(6 + level * 4.2);
+  }
+  function expFromEnemy(e) {
+    var base = 8 + Math.floor((e.level || 5) * 0.35);
+    var sp = SPECIES[e.sid];
+    if (sp && sp.line === "boss") base = Math.round(base * 2.2);
+    else if (e._burnElite) base = Math.round(base * 1.8);
+    else if (e._elite) base = Math.round(base * 1.5);
+    return Math.max(6, base);
+  }
+  function gainExp(mon, amount) {
+    if (!mon) return null;
+    if (typeof mon.exp !== "number") mon.exp = 0;
+    var before = snapshotStats(mon);
+    var startLevel = mon.level;
+    var gained = 0;
+    if (mon.level < maxLevel()) {
+      mon.exp += amount;
+      while (mon.level < maxLevel() && mon.exp >= expToNext(mon.level)) {
+        mon.exp -= expToNext(mon.level);
+        var ratio = mon.hp / Math.max(1, maxHp(mon));
+        mon.level += 1;
+        if (mon.hp > 0) mon.hp = Math.max(1, Math.round(maxHp(mon) * ratio));
+        else mon.hp = Math.min(mon.hp, maxHp(mon));
+        gained++;
+      }
+      if (mon.level >= maxLevel()) mon.exp = 0;
+    }
+    var after = snapshotStats(mon);
+    var lin = lineageOf(mon);
+    var nat = natureById(mon.nature);
+    var need = expToNext(mon.level);
+    return {
+      mon: mon, amount: amount, gained: gained, startLevel: startLevel,
+      before: before, after: after,
+      deltaText: formatStatDelta(before, after),
+      lineageName: lin.name, lineageDesc: lin.desc || "",
+      natureName: nat.name, natureHint: natureHint(nat),
+      exp: mon.exp, need: need, remain: need ? Math.max(0, need - mon.exp) : 0
+    };
+  }
+  function expBarHtml(mon) {
+    if (!mon || mon.level >= maxLevel()) return '<div class="exp-line">EXP：已達最高等級 Lv' + maxLevel() + "</div>";
+    var need = expToNext(mon.level);
+    var cur = mon.exp || 0;
+    var pct = Math.round(clamp(cur / need, 0, 1) * 100);
+    return '<div class="exp-line">EXP ' + cur + "／" + need + "（距離升級還差 " + (need - cur) + "）</div>" +
+      '<div class="exp-bar"><i style="width:' + pct + '%"></i></div>';
+  }
+
+  // 寶可夢風格公式（Lv 約 3–20）＋系列特長成長倍率＋性格修正
   function calcStat(mon, stat) {
     var sp = SPECIES[mon.sid];
     var base = (sp.base && sp.base[stat]) || 40;
     var iv = (mon.iv && mon.iv[stat]) || 0;
     var ev = (mon.ev && mon.ev[stat]) || 0;
     var lv = mon.level || 5;
+    var growth = lineageGrowth(mon, stat);
     if (stat === "hp") {
-      var hp = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100) + lv + 10;
+      var hp = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100 * growth) + lv + 10;
       if (typeof hasRelic === "function" && hasRelic("star_scale") && mon && !mon._enemy) hp = Math.max(1, Math.floor(hp * 1.08));
       return hp;
     }
-    var raw = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100) + 5;
+    var raw = Math.floor((2 * base + iv + Math.floor(ev / 4)) * lv / 100 * growth) + 5;
     var v = Math.max(1, Math.floor(raw * natureMod(mon, stat)));
     if (typeof hasRelic === "function" && hasRelic("star_scale") && mon && !mon._enemy) v = Math.max(1, Math.floor(v * 1.08));
     return v;
@@ -427,6 +534,7 @@
       nature: pick(NATURES).id,
       status: null,
       sleepTurns: 0,
+      exp: 0,
       hp: 1
     };
     mon.hp = maxHp(mon);
@@ -466,22 +574,31 @@
   }
 
   /* ======================= 進化 ======================= */
+  function evoNeed(sp) {
+    var E = CFG.EVOLUTION;
+    if (sp.stage === 1) return { count: E.STAGE2, level: E.STAGE2_LEVEL || 1 };
+    return { count: E.STAGE3, level: E.STAGE3_LEVEL || 1 };
+  }
   function evoTarget(mon) {
     var sp = SPECIES[mon.sid];
     if (!sp.evolvesTo) return null;
     var count = state.subjectCorrect[sp.subject] || 0;
-    if (sp.stage === 1 && count >= CFG.EVOLUTION.STAGE2) return sp.evolvesTo;
-    if (sp.stage === 2 && count >= CFG.EVOLUTION.STAGE3) return sp.evolvesTo;
+    var need = evoNeed(sp);
+    // 只會向前進化，已進化的舊存檔不受新門檻影響
+    if (count >= need.count && (mon.level || 1) >= need.level) return sp.evolvesTo;
     return null;
   }
   function evoProgress(mon) {
     var sp = SPECIES[mon.sid];
     var count = state.subjectCorrect[sp.subject] || 0;
     if (!sp.evolvesTo) return { text: sp.line === "boss" ? "" : "已是最終階段", pct: 100, count: count, need: count };
-    var need = sp.stage === 1 ? CFG.EVOLUTION.STAGE2 : CFG.EVOLUTION.STAGE3;
+    var need = evoNeed(sp);
     var from = sp.stage === 1 ? 0 : CFG.EVOLUTION.STAGE2;
-    var pct = clamp((count - from) / (need - from), 0, 1) * 100;
-    return { text: SUBJECTS[sp.subject].name + "答對 " + count + "／" + need + " 題進化", pct: pct, count: count, need: need };
+    var pct = clamp((count - from) / Math.max(1, need.count - from), 0, 1) * 100;
+    var lvOk = (mon.level || 1) >= need.level;
+    var text = SUBJECTS[sp.subject].name + "答對 " + count + "／" + need.count + " 題　＋　Lv" + need.level +
+      (lvOk ? "✔" : "（現在 Lv" + (mon.level || 1) + "）") + " 進化";
+    return { text: text, pct: pct, count: count, need: need.count };
   }
 
   var evoQueue = [];
@@ -1111,10 +1228,21 @@
       secondWindUsed: false,
       subjectProc: {}
     };
+    finalizeDoubleBattle(diff, pool, false);
     renderBattle();
-    var intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪」——野生的 " + SPECIES[enemy.sid].name + " 出現了！（刷怪不會前進地圖）";
+    var intro;
+    if (battle.double) {
+      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪・雙打」——野生的 " +
+        SPECIES[battle.enemies[0].sid].name + " 與 " + SPECIES[battle.enemies[1].sid].name + " 同時出現了！";
+    } else {
+      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪」——野生的 " + SPECIES[enemy.sid].name + " 出現了！（刷怪不會前進地圖）";
+    }
     say(intro, function () {
-      say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+      if (battle.double) {
+        say("去吧！" + battle.actives.map(function (i) { return SPECIES[state.party[i].sid].name; }).join("、") + "！", function () { beginDoubleCommandRound(); });
+      } else {
+        say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+      }
     });
   }
 
@@ -1184,20 +1312,37 @@
       secondWindUsed: false,
       subjectProc: {}
     };
+    var poolForDouble = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
+    finalizeDoubleBattle(diff, poolForDouble, node.type === "elite" || node.type === "burn_elite");
     renderBattle();
     var label = window.Climb.NODE_TYPES[node.type].name;
-    var intro = metaActLine() + "「" + label + "」——" +
-      (battle.waves.length > 1
-        ? ("連續戰鬥 " + battle.waves.length + " 隻！第 1 隻是 " + SPECIES[battle.enemy.sid].name + "！")
-        : ((battle.boss ? "頭目 " : "野生的 ") + SPECIES[battle.enemy.sid].name + " 出現了！"));
+    var intro;
+    if (battle.double) {
+      intro = metaActLine() + "「" + label + "・雙打」——野生的 " + SPECIES[battle.enemies[0].sid].name +
+        " 與 " + SPECIES[battle.enemies[1].sid].name + " 同時出現了！";
+    } else {
+      intro = metaActLine() + "「" + label + "」——" +
+        (battle.waves.length > 1
+          ? ("連續戰鬥 " + battle.waves.length + " 隻！第 1 隻是 " + SPECIES[battle.enemy.sid].name + "！")
+          : ((battle.boss ? "頭目 " : "野生的 ") + SPECIES[battle.enemy.sid].name + " 出現了！"));
+    }
     if (node.type === "burn_elite") intro += "（火焰強化・高風險，勝利可獲鑰匙🔥）";
+    function afterGo() {
+      if (battle.double) beginDoubleCommandRound();
+      else showCommands();
+    }
+    function goLine() {
+      if (battle.double) {
+        say("去吧！" + battle.actives.map(function (i) { return SPECIES[state.party[i].sid].name; }).join("、") + "！", afterGo);
+      } else {
+        say("去吧！" + SPECIES[activeMon().sid].name + "！", afterGo);
+      }
+    }
     say(intro, function () {
       if (hasRelic("iron_mirror")) {
-        say("堅韌護心鏡發動！暫時減傷！", function () {
-          say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
-        });
+        say("堅韌護心鏡發動！暫時減傷！", goLine);
       } else {
-        say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+        goLine();
       }
     });
   }
@@ -1469,6 +1614,7 @@
       (m.status ? "・" + statusName(m.status) : "") + "</div>" +
       '<div class="bar' + hpClass(m.hp / mh) + '"><i style="width:' + (m.hp / mh * 100) + '%"></i></div>' +
       (sp.line !== "boss" ? '<div class="evo-line">' + ep.text + '</div><div class="evo-bar"><i style="width:' + ep.pct + '%"></i></div>' : "") +
+      expBarHtml(m) +
       (extra || "") + "</div>";
   }
   function hpClass(r) { return r <= 0.2 ? " low" : r <= 0.5 ? " mid" : ""; }
@@ -1563,6 +1709,7 @@
       typeBadgesHtml(m.sid) +
       "<p style='margin:4px 0;font-size:13px'>" + esc(sp.desc) + "</p>" +
       "<p><b>定位：</b>" + esc(sp.archetype || "") + "　<b>性格：</b>" + esc(n.name) + "（" + natureHint(n) + "）</p>" +
+      "<p><b>系列特長：</b>" + esc(lineageOf(m).name) + "　<span style='font-size:12px;font-weight:600'>" + esc(lineageOf(m).desc || "") + "</span></p>" +
       "<table><tr><th></th><th>種族值</th><th>天賦 IV</th><th>努力 EV</th><th>實際</th></tr>" +
       ["hp", "atk", "def", "spd"].map(function (st) {
         var labels = { hp: "HP", atk: "攻擊", def: "防禦", spd: "速度" };
@@ -1571,7 +1718,7 @@
       }).join("") +
       "</table>" +
       "<p style='font-size:13px;margin-top:6px'>努力值合計 " + evTotal(m) + "／" + CFG.EV_TOTAL_CAP +
-      "　｜　" + evoProgress(m).text + "</p>" +
+      "　｜　" + evoProgress(m).text + "</p>" + expBarHtml(m) +
       "</div></div>";
     var bd = modal("精靈詳細", body, '<button class="btn" id="detail-back">返回隊伍</button>', function () {
       mountSprite($("#detail-sprite", bd), sp.sprite, 4);
@@ -1582,16 +1729,40 @@
   function openDex() {
     var ids = Object.keys(SPECIES);
     var caughtCount = ids.filter(function (id) { return state.dexCaught[id]; }).length;
-    var body = "<p>已收服 <b>" + caughtCount + "</b> ／ " + ids.length + " 種</p><div class='dex-grid'>" +
-      ids.map(function (id, i) {
+    var order = D.SUBJECT_ORDER.concat(["boss"]);
+    function subjectOf(id) {
+      var sp = SPECIES[id];
+      if (!sp) return "boss";
+      if (sp.line === "boss") return "boss";
+      return sp.subject;
+    }
+    var sections = "";
+    var globalNo = 0;
+    order.forEach(function (sk) {
+      var list = ids.filter(function (id) { return subjectOf(id) === sk; });
+      if (!list.length) return;
+      var title = sk === "boss" ? "頭目" : (SUBJECTS[sk].elementName + "・" + SUBJECTS[sk].name);
+      var color = sk === "boss" ? "#8a3030" : SUBJECTS[sk].color;
+      var secCaught = list.filter(function (id) { return state.dexCaught[id]; }).length;
+      sections += '<div class="dex-section"><div class="dex-sec-title" style="border-color:' + color + '">' +
+        esc(title) + "（" + secCaught + "/" + list.length + "）</div><div class='dex-grid'>";
+      list.forEach(function (id) {
+        globalNo++;
         var sp = SPECIES[id];
         var caught = state.dexCaught[id];
         var seen = state.dexSeen[id];
-        var no = ("00" + (i + 1)).slice(-3);
-        if (!seen) return '<div class="dex-cell unknown"><div>#' + no + '</div><div>？？？</div></div>';
-        return '<div class="dex-cell"><div>#' + no + "</div><div class='m-sprite' data-sprite-name='" + sp.sprite + "' data-scale='2'></div><div>" +
-          (caught ? esc(sp.name) : "？？？") + "</div>" + (caught ? typeBadgesHtml(id) : "") + "</div>";
-      }).join("") + "</div>";
+        var no = ("00" + globalNo).slice(-3);
+        if (!seen) {
+          sections += '<div class="dex-cell unknown"><div>#' + no + '</div><div>？？？</div></div>';
+          return;
+        }
+        sections += '<div class="dex-cell"><div>#' + no + "</div><div class='m-sprite' data-sprite-name='" +
+          sp.sprite + "' data-scale='2'></div><div>" + (caught ? esc(sp.name) : "？？？") +
+          "</div>" + (caught ? typeBadgesHtml(id) : "") + "</div>";
+      });
+      sections += "</div></div>";
+    });
+    var body = "<p class='dex-summary'>已收服 <b>" + caughtCount + "</b> ／ " + ids.length + " 種</p>" + sections;
     var bd = modal("精靈圖鑑", body, "", function () { fillSprites(bd); });
   }
 
@@ -1716,33 +1887,315 @@
     else showCommands();
   }
 
+  /* ======================= v3.4 雙打對戰 ======================= */
+  function livingPartyIndices() {
+    var out = [];
+    state.party.forEach(function (m, i) { if (m.hp > 0) out.push(i); });
+    return out;
+  }
+  function pickDoubleActives() {
+    return livingPartyIndices().slice(0, 2);
+  }
+  function isDouble() { return !!(battle && battle.double); }
+  function aliveEnemies() {
+    if (!battle) return [];
+    if (!battle.double) return battle.enemy && battle.enemy.hp > 0 ? [battle.enemy] : [];
+    return (battle.enemies || []).filter(function (e) { return e && e.hp > 0; });
+  }
+  function syncDoubleTarget() {
+    if (!battle || !battle.double) return;
+    if (!battle.enemies) return;
+    if (!battle.enemies[battle.targetEnemy] || battle.enemies[battle.targetEnemy].hp <= 0) {
+      for (var i = 0; i < battle.enemies.length; i++) {
+        if (battle.enemies[i].hp > 0) { battle.targetEnemy = i; break; }
+      }
+    }
+    battle.enemy = battle.enemies[battle.targetEnemy];
+    battle.eStages = (battle.eStagesArr && battle.eStagesArr[battle.targetEnemy]) || battle.eStages || { atk: 0, def: 0, spd: 0 };
+  }
+  function syncActiveStages() {
+    if (!battle) return;
+    if (battle.double && battle.slotStages) {
+      var key = String(battle.active);
+      if (!battle.slotStages[key]) battle.slotStages[key] = { atk: 0, def: 0, spd: 0 };
+      battle.pStages = battle.slotStages[key];
+    }
+  }
+  function setBattleActive(partyIdx) {
+    battle.active = partyIdx;
+    if (battle.actives) {
+      var slot = battle.actives.indexOf(partyIdx);
+      if (slot >= 0) battle.activeSlot = slot;
+    }
+    syncActiveStages();
+  }
+  function shouldDoubleEncounter(act, row, nodeType, rng) {
+    rng = rng || Math.random;
+    var r = typeof rng === "function" ? rng() : Math.random();
+    if (nodeType === "boss") return false;
+    if (nodeType === "burn_elite") return act >= 1 && r < 0.70;
+    if (nodeType === "elite") return act >= 1 && r < (act >= 2 ? 0.55 : 0.35);
+    if (nodeType === "monster" || nodeType === "grind") {
+      if (act === 1 && row >= 8) return r < 0.28;
+      if (act === 2 && row >= 5) return r < 0.38;
+      if (act >= 3) return r < (row >= 4 ? 0.45 : 0.25);
+    }
+    return false;
+  }
+
+  function finalizeDoubleBattle(diff, pool, eliteLike) {
+    if (!battle || battle.boss) return;
+    var chance = (diff && diff.doubleChance) || 0;
+    if (!(battle._forceDouble || (chance > 0 && Math.random() < chance))) return;
+    pool = pool || [];
+    var e0 = battle.enemy || (battle.waves && battle.waves[0]);
+    if (!e0) return;
+    var sid2 = pool.length ? pool[Math.floor(Math.random() * pool.length)] : e0.sid;
+    var tries = 0;
+    while (tries < 8 && sid2 === e0.sid && pool.length > 1) {
+      sid2 = pool[Math.floor(Math.random() * pool.length)]; tries++;
+    }
+    var e1 = makeEnemy(sid2, (diff && diff.level) || e0.level);
+    if (eliteLike || e0._elite) e1._elite = true;
+    if (e0._burnElite) {
+      e1.iv.hp = Math.min(31, (e1.iv.hp || 0) + 8);
+      e1.iv.atk = Math.min(31, (e1.iv.atk || 0) + 4);
+      e1.hp = maxHp(e1);
+      e1._burnElite = true;
+    }
+    state.dexSeen[sid2] = true;
+    battle.double = true;
+    battle.enemies = [e0, e1];
+    battle.waves = [e0, e1];
+    battle.waveIndex = 0;
+    battle.targetEnemy = 0;
+    battle.enemy = e0;
+    battle.actives = pickDoubleActives();
+    battle.active = battle.actives[0];
+    battle.activeSlot = 0;
+    battle.slotStages = {};
+    battle.actives.forEach(function (i) { battle.slotStages[String(i)] = { atk: 0, def: 0, spd: 0 }; });
+    battle.pStages = battle.slotStages[String(battle.active)];
+    battle.eStagesArr = [{ atk: 0, def: 0, spd: 0 }, { atk: 0, def: 0, spd: 0 }];
+    battle.eStages = battle.eStagesArr[0];
+    battle.pending = [];
+    battle.koCounted = {};
+    battle.commandsDone = 0;
+  }
+
+  function beginDoubleCommandRound() {
+    if (!battle || !battle.double) { showCommands(); return; }
+    battle.pending = [];
+    battle.commandQueue = (battle.actives || []).filter(function (i) { return state.party[i] && state.party[i].hp > 0; });
+    if (!battle.commandQueue.length) { loseBattle(); return; }
+    battle.commandsDone = 0;
+    setBattleActive(battle.commandQueue[0]);
+    remountDoubleSprites();
+    showCommands();
+  }
+  function queuePlayerPending(factor, prefix, subj) {
+    battle.pending = battle.pending || [];
+    battle.pending.push({
+      side: "player",
+      partyIdx: battle.active,
+      action: battle.action,
+      tactic: battle.tactic,
+      skillElement: battle.skillElement,
+      normalAttack: battle.normalAttack,
+      factor: factor,
+      prefix: prefix || "",
+      subj: subj,
+      targetEnemy: battle.targetEnemy || 0,
+      priority: playerPriority(),
+      spd: battleSpd(activeMon(), battle.pStages)
+    });
+  }
+  function enqueueEnemyIntents() {
+    (battle.enemies || []).forEach(function (e, i) {
+      if (!e || e.hp <= 0) return;
+      var stages = (battle.eStagesArr && battle.eStagesArr[i]) || { atk: 0, def: 0, spd: 0 };
+      var targets = (battle.actives || []).filter(function (pi) { return state.party[pi] && state.party[pi].hp > 0; });
+      if (!targets.length) return;
+      var tIdx = targets[Math.floor(Math.random() * targets.length)];
+      battle.pending.push({
+        side: "enemy",
+        enemyIdx: i,
+        action: "attack",
+        targetPartyIdx: tIdx,
+        priority: 0,
+        spd: battleSpd(e, stages)
+      });
+    });
+  }
+  function resolvePendingQueue(done) {
+    done = done || function () { battle._resolvingPending = false; endOfTurnEffects(function () { beginDoubleCommandRound(); }); };
+    battle.pending.sort(function (a, b) {
+      if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+      if ((b.spd || 0) !== (a.spd || 0)) return (b.spd || 0) - (a.spd || 0);
+      return Math.random() < 0.5 ? -1 : 1;
+    });
+    var queue = battle.pending.slice();
+    battle.pending = [];
+    battle._resolvingPending = true;
+    function next() {
+      if (!battle || battle.over) return;
+      if (aliveEnemies().length === 0) { winBattle(); return; }
+      if (!livingPartyIndices().length) { loseBattle(); return; }
+      if (!queue.length) { done(); return; }
+      var act = queue.shift();
+      if (act.side === "player") {
+        if (!state.party[act.partyIdx] || state.party[act.partyIdx].hp <= 0) { next(); return; }
+        setBattleActive(act.partyIdx);
+        battle.action = act.action;
+        battle.tactic = act.tactic;
+        battle.skillElement = act.skillElement;
+        battle.normalAttack = act.normalAttack;
+        battle.targetEnemy = act.targetEnemy || 0;
+        syncDoubleTarget();
+        if (!battle.enemy || battle.enemy.hp <= 0) { next(); return; }
+        runPlayerAction(act.factor, act.prefix || "", act.subj, function () {
+          if (!battle || battle.over) return;
+          next();
+        });
+      } else {
+        var e = battle.enemies[act.enemyIdx];
+        if (!e || e.hp <= 0) { next(); return; }
+        var tIdx = act.targetPartyIdx;
+        if (!state.party[tIdx] || state.party[tIdx].hp <= 0) {
+          var alts = (battle.actives || []).filter(function (pi) { return state.party[pi] && state.party[pi].hp > 0; });
+          if (!alts.length) { loseBattle(); return; }
+          tIdx = alts[0];
+        }
+        setBattleActive(tIdx);
+        battle.enemy = e;
+        battle.targetEnemy = act.enemyIdx;
+        battle.eStages = (battle.eStagesArr && battle.eStagesArr[act.enemyIdx]) || { atk: 0, def: 0, spd: 0 };
+        doEnemyAttack(function () {
+          if (!battle || battle.over) return;
+          if (state.party[tIdx].hp <= 0) {
+            handleDoubleFaint(tIdx, function () { next(); });
+          } else next();
+        }, true);
+      }
+    }
+    next();
+  }
+  function handleDoubleFaint(partyIdx, then) {
+    say(SPECIES[state.party[partyIdx].sid].name + " 失去戰鬥能力了！", function () {
+      var bench = -1;
+      for (var i = 0; i < state.party.length; i++) {
+        if (state.party[i].hp > 0 && (battle.actives || []).indexOf(i) < 0) { bench = i; break; }
+      }
+      if (bench >= 0) {
+        var slot = (battle.actives || []).indexOf(partyIdx);
+        if (slot >= 0) battle.actives[slot] = bench;
+        setBattleActive(bench);
+        if (battle.slotStages) battle.slotStages[String(bench)] = { atk: 0, def: 0, spd: 0 };
+        remountDoubleSprites();
+        say("去吧！" + SPECIES[state.party[bench].sid].name + "！", then);
+      } else {
+        battle.actives = (battle.actives || []).filter(function (i) { return state.party[i].hp > 0; });
+        if (!battle.actives.length) { loseBattle(); return; }
+        setBattleActive(battle.actives[0]);
+        remountDoubleSprites();
+        then();
+      }
+    });
+  }
+  function remountDoubleSprites() {
+    if (!battle || !battle.double) return;
+    (battle.enemies || []).forEach(function (e, i) {
+      var el = $("#enemy-mon-" + i);
+      if (!el) return;
+      if (e.hp <= 0) { el.classList.add("fainted"); return; }
+      el.classList.remove("fainted");
+      mountSprite(el, SPECIES[e.sid].sprite, i === 0 ? 4 : 3.5);
+    });
+    (battle.actives || []).forEach(function (pi, i) {
+      var el = $("#player-mon-" + i);
+      if (!el) return;
+      var m = state.party[pi];
+      if (!m || m.hp <= 0) { el.classList.add("fainted"); return; }
+      el.classList.remove("fainted");
+      mountSprite(el, SPECIES[m.sid].sprite, i === 0 ? 5 : 4.5, { flip: true });
+      if (pi === battle.active) el.classList.add("active-actor");
+      else el.classList.remove("active-actor");
+    });
+    updateHuds();
+  }
+  function targetPickerHtml() {
+    if (!isDouble()) return "";
+    return '<div class="target-row" id="target-row">' +
+      (battle.enemies || []).map(function (e, i) {
+        if (!e || e.hp <= 0) return '<button class="btn target-btn dead" disabled>倒下</button>';
+        var sel = (battle.targetEnemy === i) ? " selected" : "";
+        return '<button class="btn target-btn' + sel + '" data-target="' + i + '">瞄準 ' + esc(SPECIES[e.sid].name) +
+          " Lv" + e.level + "</button>";
+      }).join("") + "</div>";
+  }
+  function bindTargetPicker() {
+    $all("[data-target]").forEach(function (b) {
+      b.onclick = function () {
+        battle.targetEnemy = parseInt(b.getAttribute("data-target"), 10);
+        syncDoubleTarget();
+        window.SFX.play("cursor");
+        updateHuds();
+        $all(".target-btn").forEach(function (x) { x.classList.remove("selected"); });
+        b.classList.add("selected");
+      };
+    });
+  }
+
   function activeMon() { return state.party[battle.active]; }
 
   function renderBattle() {
     view = "battle";
     var f = floorInfo(battle.floor);
-    var waveLabel = battle.waves.length > 1
-      ? '<div class="wave-banner" id="wave-banner">第 ' + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻</div>"
-      : "";
+    var waveLabel = "";
+    if (battle.double) {
+      waveLabel = '<div class="wave-banner" id="wave-banner">雙打對戰 2vs' + Math.min(2, (battle.actives || []).length) + "</div>";
+    } else if (battle.waves.length > 1) {
+      waveLabel = '<div class="wave-banner" id="wave-banner">第 ' + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻</div>";
+    }
+    var fieldInner;
+    if (battle.double) {
+      fieldInner =
+        '<div class="platform enemy e0"></div><div class="platform enemy e1"></div>' +
+        '<div class="platform player p0"></div><div class="platform player p1"></div>' +
+        '<div class="combatant enemy-mon idle double e0" id="enemy-mon-0"></div>' +
+        '<div class="combatant enemy-mon idle double e1" id="enemy-mon-1"></div>' +
+        '<div class="combatant player-mon idle double p0" id="player-mon-0"></div>' +
+        '<div class="combatant player-mon idle double p1" id="player-mon-1"></div>' +
+        '<div class="hud enemy double e0" id="hud-enemy-0"></div>' +
+        '<div class="hud enemy double e1" id="hud-enemy-1"></div>' +
+        '<div class="hud player double p0" id="hud-player-0"></div>' +
+        '<div class="hud player double p1" id="hud-player-1"></div>';
+    } else {
+      fieldInner =
+        '<div class="platform enemy"></div><div class="platform player"></div>' +
+        '<div class="combatant enemy-mon idle" id="enemy-mon"></div>' +
+        '<div class="combatant player-mon idle" id="player-mon"></div>' +
+        '<div class="hud enemy" id="hud-enemy"></div>' +
+        '<div class="hud player" id="hud-player"></div>';
+    }
     screenEl.innerHTML =
-      '<section class="scene battle-scene" id="battle-scene">' +
+      '<section class="scene battle-scene' + (battle.double ? " double-battle" : "") + '" id="battle-scene">' +
       '<div class="battlefield" id="battlefield">' +
       '<canvas class="bg" id="battle-bg"></canvas>' +
-      '<div class="floor-banner">第 ' + battle.floor + " 層・" + f.name + "　" + D.TIER_NAMES[battle.tier] + "題　🪙 " + state.gold + "</div>" +
-      waveLabel +
-      '<div class="platform enemy"></div><div class="platform player"></div>' +
-      '<div class="combatant enemy-mon idle" id="enemy-mon"></div>' +
-      '<div class="combatant player-mon idle" id="player-mon"></div>' +
-      '<div class="hud enemy" id="hud-enemy"></div>' +
-      '<div class="hud player" id="hud-player"></div>' +
+      '<div class="floor-banner">第 ' + battle.floor + " 層・" + f.name + "　" + D.TIER_NAMES[battle.tier] + "題　🪙 " + state.gold +
+      (battle.double ? "　⚔️雙打" : "") + "</div>" +
+      waveLabel + fieldInner +
       '<div class="fx-layer" id="fx-layer"><canvas id="fx"></canvas></div>' +
       "</div>" +
       '<div class="battle-bottom" id="battle-bottom"></div>' +
       "</section>";
     drawBattleBg(battle.floor);
-    mountSprite($("#enemy-mon"), SPECIES[battle.enemy.sid].sprite, 5);
-    mountSprite($("#player-mon"), SPECIES[activeMon().sid].sprite, 6, { flip: true });
-    updateHuds();
+    if (battle.double) remountDoubleSprites();
+    else {
+      mountSprite($("#enemy-mon"), SPECIES[battle.enemy.sid].sprite, 5);
+      mountSprite($("#player-mon"), SPECIES[activeMon().sid].sprite, 6, { flip: true });
+      updateHuds();
+    }
     showMessageBox("");
   }
 
@@ -1806,33 +2259,82 @@
     return out;
   }
 
+  function fillHud(el, mon, stages, opts) {
+    if (!el || !mon) return;
+    opts = opts || {};
+    var sp = SPECIES[mon.sid];
+    var r = mon.hp / maxHp(mon);
+    var namePrefix = opts.boss ? "頭目 " : "";
+    var activeMark = opts.active ? "✦ " : "";
+    var targetMark = opts.targeted ? "◎ " : "";
+    el.classList.toggle("hud-active", !!opts.active);
+    el.classList.toggle("hud-target", !!opts.targeted);
+    el.innerHTML =
+      '<div class="hud-row"><span class="hud-name">' + targetMark + activeMark + namePrefix + esc(sp.name) + '</span><span class="hud-lv">Lv' + mon.level + "</span></div>" +
+      '<div class="hud-tags">' + typeBadgesHtml(mon.sid) + statusHtml(mon, opts.extraStatus || "") + stagesHtml(stages || { atk: 0, def: 0, spd: 0 }) +
+      (opts.boss ? '<span class="tag" style="background:#f2bfae">無法捕捉</span>' :
+        (opts.capturable && r < CFG.CAPTURE_HP_RATIO ? '<span class="tag" style="background:#ffe08a">可捕捉！</span>' : "")) + "</div>" +
+      '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(r) + '"><i style="width:' + (r * 100) + '%"></i></div></div>' +
+      (opts.showNum ? '<div class="hud-hpnum">' + mon.hp + " / " + maxHp(mon) + "</div>" : "");
+  }
   function updateHuds() {
+    if (!battle) return;
+    if (battle.double) {
+      (battle.enemies || []).forEach(function (e, i) {
+        fillHud($("#hud-enemy-" + i), e, (battle.eStagesArr && battle.eStagesArr[i]) || {}, {
+          targeted: battle.targetEnemy === i && e.hp > 0,
+          capturable: true,
+          boss: false
+        });
+        var em = $("#enemy-mon-" + i);
+        if (em) {
+          em.classList.toggle("is-target", battle.targetEnemy === i && e.hp > 0);
+          em.classList.toggle("fainted", e.hp <= 0);
+        }
+      });
+      (battle.actives || []).forEach(function (pi, i) {
+        var m = state.party[pi];
+        var st = (battle.slotStages && battle.slotStages[String(pi)]) || { atk: 0, def: 0, spd: 0 };
+        fillHud($("#hud-player-" + i), m, st, {
+          active: pi === battle.active,
+          showNum: true,
+          extraStatus: (pi === battle.active && (battle.protect || battle.shield)) ? '<span class="status-pill protect">防禦中</span>' : ""
+        });
+        var pm = $("#player-mon-" + i);
+        if (pm) {
+          pm.classList.toggle("active-actor", pi === battle.active);
+          pm.classList.toggle("fainted", !m || m.hp <= 0);
+        }
+      });
+      // hide unused player slot hud if only 1 active
+      if ((battle.actives || []).length < 2) {
+        var h1 = $("#hud-player-1"); if (h1) h1.innerHTML = "<div class='hud-name'>（空位）</div>";
+        var p1 = $("#player-mon-1"); if (p1) p1.classList.add("fainted");
+      }
+      var wb = $("#wave-banner");
+      if (wb) wb.textContent = "雙打・輪到 " + SPECIES[activeMon().sid].name;
+      return;
+    }
     var e = battle.enemy, esp = SPECIES[e.sid];
     var eh = $("#hud-enemy");
     if (eh) {
-      var er = e.hp / maxHp(e);
       var isBossNow = battle.boss && battle.waveIndex === battle.waves.length - 1;
-      eh.innerHTML =
-        '<div class="hud-row"><span class="hud-name">' + (isBossNow ? "頭目 " : "") + esc(esp.name) + '</span><span class="hud-lv">Lv' + e.level + "</span></div>" +
-        '<div class="hud-tags">' + typeBadgesHtml(e.sid) + statusHtml(e) + stagesHtml(battle.eStages) +
-        (isBossNow ? '<span class="tag" style="background:#f2bfae">無法捕捉</span>' :
-          (er < CFG.CAPTURE_HP_RATIO ? '<span class="tag" style="background:#ffe08a">可捕捉！</span>' : "")) + "</div>" +
-        '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(er) + '"><i style="width:' + (er * 100) + '%"></i></div></div>';
+      fillHud(eh, e, battle.eStages, { boss: isBossNow, capturable: !isBossNow });
     }
-    var m = activeMon(), sp = SPECIES[m.sid];
+    var m = activeMon();
     var ph = $("#hud-player");
-    if (ph) {
-      var mr = m.hp / maxHp(m);
-      ph.innerHTML =
-        '<div class="hud-row"><span class="hud-name">' + esc(sp.name) + '</span><span class="hud-lv">Lv' + m.level + "</span></div>" +
-        '<div class="hud-tags">' + typeBadgesHtml(m.sid) + statusHtml(m, battle.protect || battle.shield ? '<span class="status-pill protect">防禦中</span>' : "") +
-        stagesHtml(battle.pStages) +
-        (battle.focus ? '<span class="tag status-focus">專注 ×' + battle.focus + "</span>" : "") + "</div>" +
-        '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(mr) + '"><i style="width:' + (mr * 100) + '%"></i></div></div>' +
-        '<div class="hud-hpnum">' + m.hp + " / " + maxHp(m) + "</div>";
+    if (ph && m) {
+      fillHud(ph, m, battle.pStages, {
+        showNum: true,
+        extraStatus: battle.protect || battle.shield ? '<span class="status-pill protect">防禦中</span>' : "",
+        active: true
+      });
+      if (battle.focus) {
+        ph.innerHTML += '<div class="hud-tags"><span class="tag status-focus">專注 ×' + battle.focus + "</span></div>";
+      }
     }
-    var wb = $("#wave-banner");
-    if (wb) wb.textContent = "第 " + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻";
+    var wb2 = $("#wave-banner");
+    if (wb2 && !battle.double) wb2.textContent = "第 " + (battle.waveIndex + 1) + " / " + battle.waves.length + " 隻";
   }
 
   /* ---------- 訊息框 ---------- */
@@ -1892,7 +2394,8 @@
     var capOk = canCapture();
     var capTitle = (battle.boss && battle.waveIndex === battle.waves.length - 1) ? "頭目無法捕捉" : capOk ? "捕捉" : "敵方 HP 低於 " + Math.round(CFG.CAPTURE_HP_RATIO * 100) + "% 才能捕捉";
     bb.innerHTML =
-      '<div class="pxbox msgbox" id="msgbox"><span id="msg-text">' + esc(SPECIES[m.sid].name) + " 要做什麼？\n選擇行動後，會出現一題" + D.TIER_NAMES[battle.tier] + "題目。</span></div>" +
+      targetPickerHtml() +
+      '<div class="pxbox msgbox" id="msgbox"><span id="msg-text">' + (battle.double ? "【雙打】" : "") + esc(SPECIES[m.sid].name) + " 要做什麼？\n選擇行動後，會出現一題" + D.TIER_NAMES[battle.tier] + "題目。</span></div>" +
       '<div class="cmd-grid v2" id="cmd-grid">' +
       '<button class="btn cmd-attack" data-cmd="attack" id="cmd-attack"><span class="key">1</span>攻擊</button>' +
       '<button class="btn cmd-defend" data-cmd="defend" id="cmd-defend"><span class="key">2</span>防禦</button>' +
@@ -1902,6 +2405,7 @@
       '<button class="btn cmd-catch" data-cmd="capture" id="cmd-capture"' + (capOk ? "" : " disabled") + ' title="' + capTitle + '"><span class="key">6</span>捕捉</button>' +
       '<button class="btn cmd-switch" data-cmd="switch" id="cmd-switch"><span class="key">7</span>換夥伴</button>' +
       "</div>";
+    bindTargetPicker();
     $all("[data-cmd]").forEach(function (b) {
       b.onclick = function () {
         var cmd = b.getAttribute("data-cmd");
@@ -2335,6 +2839,22 @@
     showMessageBox("");
     var prefix = half ? "第二次答對了！效果減半。" : "答對了！";
 
+    if (battle.double) {
+      syncDoubleTarget();
+      queuePlayerPending(factor, prefix, subj);
+      battle.commandsDone = (battle.commandsDone || 0) + 1;
+      var need = (battle.commandQueue || []).length;
+      if (battle.commandsDone < need) {
+        setBattleActive(battle.commandQueue[battle.commandsDone]);
+        remountDoubleSprites();
+        say(prefix + "接著輪到 " + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+        return;
+      }
+      enqueueEnemyIntents();
+      say(prefix + "雙方同時行動！", function () { resolvePendingQueue(); });
+      return;
+    }
+
     // 先制：玩家優先度 > 0 時先結算玩家行動，再敵方
     var pPri = playerPriority();
     if (pPri > 0) {
@@ -2592,6 +3112,35 @@
 
   function onEnemyDefeated() {
     var e = battle.enemy;
+    if (battle.double) {
+      var eKey = String(battle.targetEnemy);
+      if (!battle.koCounted) battle.koCounted = {};
+      if (!battle.koCounted[eKey]) {
+        battle.koCounted[eKey] = true;
+        var gold = calcMonsterGold(e);
+        state.gold += gold;
+        battle.goldEarned += gold;
+        grantEV(activeMon(), SPECIES[e.sid].evYield);
+      }
+      remountDoubleSprites();
+      if (aliveEnemies().length > 0) {
+        syncDoubleTarget();
+        window.SFX.play("faint");
+        (battle.enemies || []).forEach(function (en, i) {
+          var node = $("#enemy-mon-" + i);
+          if (node && en.hp <= 0) node.classList.add("fainted");
+        });
+        say(SPECIES[e.sid].name + " 倒下了！還有對手！", function () {
+          updateHuds();
+          if (battle._resolvingPending) return;
+          showCommands();
+        });
+        return;
+      }
+      winBattle();
+      return;
+    }
+    var e = battle.enemy;
     var em = $("#enemy-mon"); if (em) em.classList.add("fainted");
     window.SFX.play("faint");
     var gold = calcMonsterGold(e);
@@ -2789,17 +3338,34 @@
       b.onclick = function () {
         window.SFX.play("select");
         var prev = battle.active;
-        battle.active = i;
-        var pm = $("#player-mon");
-        pm.classList.remove("fainted");
-        mountSprite(pm, SPECIES[m.sid].sprite, 6, { flip: true });
-        battle.shield = 0;
-        battle.protect = false;
-        battle.pStages = { atk: 0, def: 0, spd: 0 }; // 換下場重置能力階級
-        updateHuds();
+        if (battle.double) {
+          var slot = (battle.actives || []).indexOf(prev);
+          if (slot < 0) slot = 0;
+          // 若換上的已在場上另一格，只切換操作中；否則替換目前格
+          var already = (battle.actives || []).indexOf(i);
+          if (already >= 0) setBattleActive(i);
+          else {
+            battle.actives[slot] = i;
+            setBattleActive(i);
+            if (battle.slotStages) battle.slotStages[String(i)] = { atk: 0, def: 0, spd: 0 };
+          }
+          battle.shield = 0; battle.protect = false;
+          remountDoubleSprites();
+        } else {
+          battle.active = i;
+          var pm = $("#player-mon");
+          pm.classList.remove("fainted");
+          mountSprite(pm, SPECIES[m.sid].sprite, 6, { flip: true });
+          battle.shield = 0;
+          battle.protect = false;
+          battle.pStages = { atk: 0, def: 0, spd: 0 };
+          updateHuds();
+        }
         showMessageBox("");
         if (forced) {
           say("去吧！" + SPECIES[m.sid].name + "！", function () { showCommands(); });
+        } else if (battle.double) {
+          say("回來吧！" + SPECIES[state.party[prev].sid].name + "！去吧！" + SPECIES[m.sid].name + "！", function () { beginDoubleCommandRound(); });
         } else {
           say("回來吧！" + SPECIES[state.party[prev].sid].name + "！去吧！" + SPECIES[m.sid].name + "！", function () { enemyTurn(); });
         }
@@ -2841,19 +3407,28 @@
       }
     }
 
-    // 小幅升級出戰精靈
-    var m = activeMon();
-    if (m && m.hp > 0 && m.level < 20) {
-      var ratio = m.hp / maxHp(m);
-      m.level += 1;
-      m.hp = Math.max(1, Math.round(maxHp(m) * ratio));
-      if (hasRelic("xp_stone") && Math.random() < 0.4 && m.level < 20) {
-        ratio = m.hp / maxHp(m);
-        m.level += 1;
-        m.hp = Math.max(1, Math.round(maxHp(m) * ratio));
-        toast("雙倍經驗石發動！再升 1 級！");
-      }
+    // v3.4 經驗值：出戰精靈依打倒的敵人獲得 EXP，累積足夠才升級
+    var expReports = [];
+    var levelUps = [];
+    var defeated = battle.double ? (battle.enemies || []) : (battle.waves || []);
+    var totalExp = 0;
+    defeated.forEach(function (e) { if (e) totalExp += expFromEnemy(e); });
+    if (hasRelic("xp_stone")) totalExp = Math.round(totalExp * ((CFG.EXP && CFG.EXP.XP_STONE_MULT) || 1.45));
+    var recipients = [];
+    if (battle.double && battle.actives) {
+      battle.actives.forEach(function (idx) { if (state.party[idx]) recipients.push(state.party[idx]); });
+    } else {
+      recipients.push(activeMon());
     }
+    recipients.forEach(function (mon) {
+      if (!mon || mon.level >= maxLevel()) return;
+      var info = gainExp(mon, totalExp);
+      if (info) {
+        expReports.push(info);
+        if (info.gained > 0) levelUps.push(info);
+      }
+    });
+    if (levelUps.length) checkEvolutions();
     window.SFX.play("win");
     save();
     var title = "戰鬥勝利！";
@@ -2867,13 +3442,25 @@
     var ov = document.createElement("div");
     ov.className = "overlay-full";
     ov.id = "win-overlay";
-    ov.innerHTML = "<h2>" + title + "</h2>" +
+    ov.innerHTML = '<div class="result-scroll" id="result-scroll">' + "<h2>" + title + "</h2>" +
       '<div id="win-sprite"></div>' +
-      '<div class="result-stats">打倒 ' + battle.waves.length + " 隻　答對 " + battle.stats.correct + " 題　答錯 " + battle.stats.wrong +
+      '<div class="result-stats">打倒 ' + (battle.double ? (battle.enemies || battle.waves).length : battle.waves.length) + " 隻　答對 " + battle.stats.correct + " 題　答錯 " + battle.stats.wrong +
       " 題<br>本場金幣 🪙 +" + battle.goldEarned + "（持有 " + state.gold + "）" +
       (climbNode && climbNode.type === "burn_elite" ? "<br>🔥 火焰鑰匙 +1" : "") +
+      (expReports.length ? "<br><br><b>經驗值</b>" + (hasRelic("xp_stone") ? "（雙倍經驗石 ＋45%）" : "") + "<br>" + expReports.map(function (lu) {
+        var line = esc(SPECIES[lu.mon.sid].name) + " 獲得 EXP ＋" + lu.amount;
+        if (lu.gained > 0) {
+          line += "<br><b style='color:#b8740a'>升級！Lv" + lu.startLevel + " → Lv" + lu.mon.level + "</b>" +
+            (lu.gained > 1 ? "（升 " + lu.gained + " 級）" : "") + "<br>" +
+            '<span style="color:#2f7d3a;font-weight:900">' + esc(lu.deltaText) + "</span><br>" +
+            "<span style='font-size:12px'>系列特長：" + esc(lu.lineageName) + "　性格：" + esc(lu.natureName) + "（" + esc(lu.natureHint) + "）</span>";
+        }
+        line += "<br>" + (lu.mon.level >= maxLevel() ? "已達最高等級" : "距離升級還差 " + lu.remain);
+        return line;
+      }).join("<br>") : "") +
       "</div>" +
       evoSummaryHtml() +
+      '</div>' +
       '<div class="result-btns">' +
       '<button class="btn btn-primary" id="result-ok">' + (battle.isGrind ? "回到營地" : "繼續前進") + "</button>" +
       (canGrindAgain(climbNode) ? '<button class="btn" id="result-grind">🔁 同層再刷一場</button>' : "") +
@@ -3059,11 +3646,23 @@
     earth: ["#e0c080", "#a87a48", "#f4e0b0"]
   };
 
+  function enemyDom() {
+    if (battle && battle.double) return $("#enemy-mon-" + (battle.targetEnemy || 0)) || $("#enemy-mon-0");
+    return $("#enemy-mon");
+  }
+  function playerDom() {
+    if (battle && battle.double) {
+      var slot = (battle.actives || []).indexOf(battle.active);
+      if (slot < 0) slot = 0;
+      return $("#player-mon-" + slot) || $("#player-mon-0");
+    }
+    return $("#player-mon");
+  }
   function animateAttack(element, targetWho, strong) {
     return new Promise(function (resolve) {
       var c = fxCanvas();
-      var target = $(targetWho === "enemy" ? "#enemy-mon" : "#player-mon");
-      var source = $(targetWho === "enemy" ? "#player-mon" : "#enemy-mon");
+      var target = targetWho === "enemy" ? enemyDom() : playerDom();
+      var source = targetWho === "enemy" ? playerDom() : enemyDom();
       window.SFX.play(strong ? "superHit" : "hit");
       if (!c || !target) { resolve(); return; }
       var ctx = c.getContext("2d");
@@ -3115,7 +3714,7 @@
 
   function sparkleFx(who, color) {
     var c = fxCanvas();
-    var target = $(who === "enemy" ? "#enemy-mon" : "#player-mon");
+    var target = who === "enemy" ? enemyDom() : playerDom();
     if (!c || !target) return;
     var ctx = c.getContext("2d");
     var p = centerOf(target);
@@ -3138,7 +3737,7 @@
 
   function shieldFx() {
     var c = fxCanvas();
-    var target = $("#player-mon");
+    var target = playerDom();
     if (!c || !target) return;
     var ctx = c.getContext("2d");
     var p = centerOf(target);
@@ -3159,10 +3758,10 @@
   function captureFx() {
     return new Promise(function (resolve) {
       var c = fxCanvas();
-      var target = $("#enemy-mon");
+      var target = enemyDom();
       if (!c || !target) { resolve(); return; }
       var ctx = c.getContext("2d");
-      var from = centerOf($("#player-mon")), to = centerOf(target);
+      var from = centerOf(playerDom()), to = centerOf(target);
       var orb = window.Sprites.render("orb");
       var start = performance.now();
       var hidden = false;
@@ -3242,6 +3841,41 @@
     getState: function () { return state; },
     getBattle: function () { return battle; },
     getView: function () { return view; },
+    forceDoubleGrind: function () {
+      var row = typeof grindRow === 'function' ? grindRow() : 8;
+      var diff = window.Climb.difficultyFor(state.climbAct || 1, Math.max(8, row), 'monster');
+      diff.doubleChance = 1;
+      var pool = window.Climb.enemyPools(state.climbAct || 1, false);
+      var sid = pool[0];
+      var enemy = makeEnemy(sid, diff.level);
+      state.dexSeen[sid] = true;
+      var first = livingPartyIndices()[0] || 0;
+      battle = {
+        floor: ((state.climbAct || 1) - 1) * 20 + (Math.max(8, row) + 1),
+        climbNodeId: null, isGrind: true, grindRow: Math.max(8, row), climbType: 'monster',
+        tier: diff.tier, boss: false, waves: [enemy], waveIndex: 0, enemy: enemy, active: first,
+        phase: 'intro', action: null, tactic: null, question: null, attempt: 1, wrongChoices: [],
+        cutUsed: false, hintUsed: false, shield: 0, focus: 0,
+        pStages: { atk: 0, def: 0, spd: 0 }, eStages: { atk: 0, def: 0, spd: 0 },
+        protect: false, goldEarned: 0, firstTryBonus: 0, over: false,
+        stats: { correct: 0, wrong: 0 }, log: '', secondWindUsed: false, subjectProc: {},
+        _forceDouble: true
+      };
+      finalizeDoubleBattle(diff, pool, false);
+      renderBattle();
+      beginDoubleCommandRound();
+      return battle;
+    },
+    snapshotAndLevel: function (sid) {
+      var mon = {
+        uid: 1, sid: sid || "m1", level: 5,
+        iv: { hp: 20, atk: 20, def: 20, spd: 20 },
+        ev: { hp: 0, atk: 0, def: 0, spd: 0 },
+        nature: "jolly", status: null, sleepTurns: 0, hp: 1
+      };
+      mon.hp = maxHp(mon);
+      return levelUpMon(mon, 1);
+    },
     mastery: function () { return { counts: allSubjectCounts(), rank: balancedMasteryRank(), mult: masteryBonusMult(), maxed: maxedSubjectsMap(), hiddenUnlocked: hiddenBossUnlocked() }; },
     climb: function () { return { act: state && state.climbAct, keys: state && state.climbKeys, relics: state && state.relics, available: state && state.climbAvailable, path: state && state.climbPath, finale: state && finaleUnlockedFor(state) }; },
     genMap: function (seed, act) { return window.Climb.generateAct(seed, act); },
