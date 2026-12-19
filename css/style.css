@@ -313,17 +313,43 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .tier-3 { background: #f2bfae; }
 
 .camp {
-  display: flex; flex-direction: column; min-height: 0; gap: 6px;
-  overflow-y: auto; -webkit-overflow-scrolling: touch;
-  padding: 0 4px 6px 0;
+  display: flex; flex-direction: column; min-height: 0; gap: 5px;
+  overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y;
+  padding: 0 3px 4px 0;
 }
-.camp-party { padding: 6px 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
-.camp-party .mini { display: flex; flex-direction: column; align-items: center; font-size: 12px; font-weight: 700; width: 58px; }
-#five-subject-box { padding: 6px 8px !important; margin-top: 0 !important; flex-shrink: 0; font-size: 13px; }
-.camp-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex-shrink: 0; }
-.camp-actions .btn { font-size: 14px; min-height: 36px; padding: 5px 8px; }
-.enter-btn { grid-column: 1 / -1; font-size: 18px !important; min-height: 44px !important; padding: 6px 10px !important; }
-#btn-reset { grid-column: 1 / -1; }
+/* 隊伍：固定單行橫排，6 隻也不會折成兩行把按鈕推下去 */
+.camp-party {
+  padding: 3px 6px; display: flex; flex-wrap: nowrap; gap: 2px;
+  align-items: center; justify-content: flex-start; flex-shrink: 0; overflow: hidden;
+}
+.camp-party > b { flex: 0 0 auto; font-size: 12px; writing-mode: vertical-rl; letter-spacing: 1px; line-height: 1; }
+.camp-party .mini {
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+  flex: 1 1 0; min-width: 0; width: auto; max-width: 56px;
+  font-size: 10px; font-weight: 700; line-height: 1.15; text-align: center;
+}
+.camp-party .mini canvas { width: 30px !important; height: 30px !important; }
+.camp-party .mini span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.camp-party > span { flex: 0 0 auto; font-size: 10px !important; line-height: 1.15; text-align: center; max-width: 3.2em; }
+/* 五科進度：精簡標題一行、提示一行、五科兩欄 */
+#five-subject-box { padding: 4px 8px !important; margin-top: 0 !important; flex-shrink: 0; font-size: 12px; line-height: 1.2; }
+.camp #five-subject-box .fs-rows { display: grid; grid-template-columns: 1fr 1fr; column-gap: 10px; row-gap: 1px; }
+.camp #five-subject-box .fs-row { margin: 0 !important; grid-template-columns: 4.3em 1fr 2.6em !important; gap: 4px !important; }
+.camp #five-subject-box .fs-row > span:first-child { font-size: 12px !important; white-space: nowrap; }
+.camp #five-subject-box .fs-row > span:last-child { font-size: 11px !important; text-align: right; }
+.camp #five-subject-box .fs-row .evo-bar { height: 7px; margin-top: 0; }
+.camp #five-subject-box .fs-hint { font-size: 11px !important; margin: 1px 0 2px !important; }
+.camp #five-subject-box .talent-badge { font-size: 11px; padding: 0 5px; }
+.camp-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; flex-shrink: 0; }
+.camp-actions .btn { font-size: 13px; min-height: 36px; min-width: 0; padding: 3px 3px; line-height: 1.15; }
+.enter-btn { grid-column: 1 / 3; font-size: 18px !important; min-height: 40px !important; padding: 4px 6px !important; }
+.grind-btn { grid-column: 3 / 4; font-size: 13px !important; min-height: 40px !important; padding: 3px 2px !important; background: #d8ecc4; white-space: nowrap; }
+.result-btns { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+.result-btns .btn { min-width: 150px; }
+/* 地圖本身可左右捲動，左欄不要被地圖寬度撐開而擠窄右欄 */
+.climb-hub .climb-main { grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr); }
+.climb-panel { min-width: 0; }
+.hub-top .btn { color: var(--ink); }
 
 /* ---------------- 戰鬥 ---------------- */
 .battle-scene { background: #1b1a24; }
@@ -714,3 +740,17 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   .climb-hub .camp { overflow: visible; padding-right: 0; }
   .climb-map-wrap { max-height: 42vh; }
 }
+
+/* v3.3 屬性特殊技能選單 */
+.skill-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.battle-bottom .skill-list + .btn, #battle-bottom > .btn { margin-top: 6px; }
+.skill-list .skill-normal { background: #f6efd6; }
+.skill-list .skill-btn small { font-size: 11px; font-weight: 700; color: #5a5546; }
+.skill-list .btn { font-size: 15px; min-height: 44px; padding: 4px 6px; }
+.skill-list .btn:disabled, .tactic-list .btn:disabled, .cmd-grid .btn:disabled { opacity: 0.55; }
+.need-el { display: inline-block; font-size: 12px; color: #7a2222; font-weight: 800; margin-left: 2px; }
+
+.grade-tag { background: #3d5a3a; color: #fdf6dc; }
+.el-subj { font-size: 12px; font-weight: 800; color: #2f3a5c; }
+.el-subj-map { display: inline-block; margin-top: 3px; font-size: 13px; font-weight: 800; color: #2f3a5c; background: #fff1b0; border: 2px solid #8a5a10; padding: 1px 6px; }
+.skill-list .skill-btn { line-height: 1.2; }
