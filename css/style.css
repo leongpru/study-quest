@@ -525,8 +525,14 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .section-label { font-weight: 900; margin: 10px 0 6px; font-size: 16px; letter-spacing: 1px; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 
-.dex-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.dex-cell { border: 3px solid #2a2f45; background: #fffdf2; padding: 6px; text-align: center; font-size: 14px; font-weight: 700; min-height: 110px; display: flex; flex-direction: column; align-items: center; }
+.dex-summary { margin: 0 0 8px; font-size: 15px; font-weight: 800; }
+.dex-section { margin-bottom: 12px; }
+.dex-sec-title {
+  font-size: 13px; font-weight: 900; margin: 0 0 6px; padding: 4px 8px;
+  background: #fff8e0; border-left: 6px solid #2a2f45; border-radius: 4px;
+}
+.dex-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.dex-cell { border: 3px solid #2a2f45; background: #fffdf2; padding: 4px; text-align: center; font-size: 12px; font-weight: 700; min-height: 96px; display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .dex-cell.unknown { background: #cfcaba; color: #5d5a50; }
 .dex-cell canvas { margin: 0 auto; }
 
@@ -576,7 +582,8 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   .hub-main { grid-template-columns: 1fr; }
   .starter-grid { grid-template-columns: repeat(3, 1fr); }
   .battle-bottom, .quiz-panel { grid-template-columns: 1fr; }
-  .dex-grid { grid-template-columns: repeat(3, 1fr); }
+  .dex-grid { grid-template-columns: repeat(4, 1fr); }
+  .dex-cell { min-height: 88px; font-size: 11px; }
   .shell-top, .shell-bottom { display: none; }
 }
 @media (max-width: 560px) {
@@ -754,3 +761,80 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .el-subj { font-size: 12px; font-weight: 800; color: #2f3a5c; }
 .el-subj-map { display: inline-block; margin-top: 3px; font-size: 13px; font-weight: 800; color: #2f3a5c; background: #fff1b0; border: 2px solid #8a5a10; padding: 1px 6px; }
 .skill-list .skill-btn { line-height: 1.2; }
+
+/* -------- v3.4 雙打佈局：HUD 各自專區，不與精靈／橫幅重疊 -------- */
+.battle-scene.double-battle .battlefield { flex: 1 1 58%; }
+.battle-scene.double-battle .floor-banner { z-index: 6; }
+.battle-scene.double-battle .wave-banner { z-index: 6; left: auto; right: 34%; top: 8px; transform: none; }
+.battle-scene.double-battle .hud.double { padding: 2px 6px 3px; }
+.battle-scene.double-battle .hud.double .hud-hpnum { display: none; }
+.battle-scene.double-battle .combatant.double.enemy-mon.e0,
+.battle-scene.double-battle .combatant.double.enemy-mon.e1 { top: 46px; }
+.battle-scene.double-battle .combatant.double.enemy-mon canvas { width: 72px; height: 72px; }
+.battle-scene.double-battle .combatant.double.player-mon canvas { width: 88px; height: 88px; }
+.battle-scene.double-battle .combatant.double.player-mon.p0 { left: 1%; bottom: 0; }
+.battle-scene.double-battle .combatant.double.player-mon.p1 { left: 17%; bottom: 0; }
+
+/* 精靈：我方左下兩隻、敵方右上兩隻 */
+.combatant.double.player-mon.p0 { left: 2%; bottom: 1%; }
+.combatant.double.player-mon.p1 { left: 19%; bottom: 1%; }
+.combatant.double.enemy-mon.e1 { right: 21%; top: 40%; }
+.combatant.double.enemy-mon.e0 { right: 2%; top: 40%; }
+.combatant.double.enemy-mon canvas { width: 96px; height: 96px; }
+.combatant.double.player-mon canvas { width: 104px; height: 104px; }
+.combatant.active-actor { filter: drop-shadow(0 0 6px #ffd84a); }
+.combatant.is-target { filter: drop-shadow(0 0 6px #7fe0c8); }
+.platform.player.p0 { left: 1%; bottom: 0; width: 120px; height: 18px; }
+.platform.player.p1 { left: 18%; bottom: 0; width: 120px; height: 18px; }
+.platform.enemy.e1 { right: 20%; top: calc(40% + 86px); width: 110px; height: 16px; }
+.platform.enemy.e0 { right: 1%; top: calc(40% + 86px); width: 110px; height: 16px; }
+
+/* 敵方 HUD：橫幅下方，左右並排 */
+.hud.double { min-width: 0; width: 172px; padding: 3px 7px 4px; font-size: 11px; }
+.hud.double .hud-name { font-size: 13px; }
+.hud.double .hud-lv { font-size: 12px; }
+.hud.double .hud-row { gap: 6px; }
+.hud.double .hud-tags { margin-top: 2px; flex-wrap: wrap; }
+.hud.double .hud-hpbar { margin-top: 2px; }
+.hud.double .hud-hpnum { font-size: 12px; margin-top: 1px; }
+.hud.double .bar { height: 8px; }
+.hud.double.e0 { left: 6px; top: 40px; }
+.hud.double.e1 { left: 184px; top: 40px; }
+/* 我方 HUD：右下並排 */
+.hud.double.p1 { right: 186px; bottom: 6px; }
+.hud.double.p0 { right: 6px; bottom: 6px; }
+.hud.hud-active { box-shadow: inset 0 0 0 2px #fff, 0 0 0 3px #ffd84a, 3px 3px 0 rgba(0,0,0,0.35); }
+.hud.hud-target { box-shadow: inset 0 0 0 2px #fff, 0 0 0 3px #7fe0c8, 3px 3px 0 rgba(0,0,0,0.35); }
+.target-row { display: flex; gap: 6px; grid-column: 1 / -1; margin-bottom: 4px; flex-wrap: wrap; }
+.target-btn { font-size: 13px !important; min-height: 34px !important; padding: 2px 8px !important; background: #d8ece8; }
+.target-btn.selected { background: #7fe0c8; font-weight: 900; }
+.target-btn.dead { opacity: 0.5; }
+.battle-scene.double-battle .battle-bottom { min-height: 170px; }
+
+/* 經驗值條 */
+.exp-line { font-size: 12px; font-weight: 700; color: #2f4f8f; margin-top: 3px; }
+.exp-bar { height: 6px; background: #cfd6e6; border: 1px solid #2a2f45; margin-top: 2px; }
+.exp-bar > i { display: block; height: 100%; background: #4a90e2; }
+
+/* v3.4 勝利畫面：內容可捲動，底部按鈕列不被進化進度文字蓋住 */
+#win-overlay { justify-content: flex-start; overflow: hidden; gap: 6px; padding: 10px 16px; }
+#win-overlay .result-scroll {
+  flex: 1 1 auto; min-height: 0; width: 100%;
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding-bottom: 4px;
+}
+#win-overlay .result-scroll > * { flex-shrink: 0; }
+#win-overlay .result-btns { flex: 0 0 auto; position: relative; z-index: 3; width: 100%; padding-top: 6px; background: #141224; }
+#win-overlay h2 { font-size: clamp(22px, 3.4vw, 34px); }
+
+/* v3.4 勝利畫面緊湊版：1024x620 也要完整顯示經驗值與進化進度 */
+#win-overlay { padding: 6px 12px; }
+#win-overlay h2 { font-size: 24px; letter-spacing: 2px; }
+#win-overlay #win-sprite canvas { width: 72px !important; height: 72px !important; }
+#win-overlay .result-scroll { gap: 4px; }
+#win-overlay .result-stats { font-size: 14px; line-height: 1.35; padding: 4px 12px; }
+#win-overlay .result-scroll > div[style] { font-size: 12px; }
+#win-overlay .result-scroll div[style*="display:flex"] { font-size: 12px !important; line-height: 1.25; }
+#win-overlay .result-btns { padding-top: 4px; }
+#win-overlay .result-btns .btn { min-height: 36px; }
