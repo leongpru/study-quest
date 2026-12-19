@@ -231,7 +231,8 @@
       climbEventPity: 0, // consecutive ? without fight
       actsCleared: [],
       retrainCost: CFG.RETRAIN_BASE_COST || 75,
-      climbMode: true
+      climbMode: true,
+      goldEconomyV33: true
     };
   }
 
@@ -250,6 +251,7 @@
 
   function migrateState(s) {
     if (!s) return null;
+    var ecoAlready = !!s.goldEconomyV33; // 要在補預設值之前判斷（新遊戲預設已是新經濟）
     var base = newState(s.trainerName);
     for (var k in base) if (s[k] === undefined) s[k] = base[k];
     if (!s.bag) s.bag = emptyBag();
@@ -280,6 +282,12 @@
     } else {
       if (!s.climbMap) ensureClimbMap(s);
     }
+    // v3.3 金幣經濟改制：舊存檔金幣與再訓練費用按比例換算一次（只換一次）
+    if (!ecoAlready) {
+      if (typeof s.gold === "number") s.gold = Math.max(CFG.GOLD_START, Math.round(s.gold / 15));
+      if (typeof s.retrainCost === "number") s.retrainCost = Math.max(CFG.RETRAIN_BASE_COST || 20, Math.round(s.retrainCost / 4));
+      s.goldEconomyV33 = true;
+    }
     // 防卡關：沒球就送 1
     if ((s.bag.ball_poke || 0) + (s.bag.ball_great || 0) + (s.bag.ball_ultra || 0) <= 0) {
       s.bag.ball_poke = 1;
@@ -301,7 +309,10 @@
       if (!raw) return null;
       var s = JSON.parse(raw);
       if (!s || !s.party || !s.party.length) return null;
-      return migrateState(s);
+      var needEcoSave = !s.goldEconomyV33;
+      var m = migrateState(s);
+      if (needEcoSave && m) { try { localStorage.setItem(CFG.SAVE_KEY, JSON.stringify(m)); } catch (e) {} }
+      return m;
     } catch (e) { return null; }
   }
 
@@ -527,6 +538,18 @@
   function floorInfo(floor) {
     for (var i = 0; i < D.FLOORS.length; i++) if (D.FLOORS[i].floor === floor) return D.FLOORS[i];
     // climb synthetic floor
+    if (battle && battle.isGrind) {
+      var gdiff = window.Climb.difficultyFor(state.climbAct, battle.grindRow || 0, "monster");
+      return {
+        floor: floor,
+        name: window.Climb.actMeta(state.climbAct).name + "・R" + ((battle.grindRow || 0) + 1),
+        tier: gdiff.tier || battle.tier || 1,
+        level: gdiff.level || 5,
+        waves: 1,
+        boss: null,
+        pool: []
+      };
+    }
     if (battle && battle.climbNodeId) {
       var node = findClimbNode(battle.climbNodeId);
       var diff = node ? window.Climb.difficultyFor(state.climbAct, node.row, node.type || battle.climbType) : null;
@@ -550,34 +573,61 @@
       var t = idx[i]; idx[i] = idx[j]; idx[j] = t;
     }
     return {
-      id: q.id, subject: q.subject, tier: q.tier, question: q.question,
+      id: q.id, subject: q.subject, tier: q.tier, grade: q.grade, question: q.question,
       options: idx.map(function (k) { return q.options[k]; }),
       answerIndex: idx.indexOf(q.answerIndex),
       explanation: q.explanation
     };
   }
 
-  function drawQuestion(tier) {
+  /* v3.3：精靈等級越高，題目難度越高 */
+  function levelDifficulty(level) {
+    level = level || 1;
+    if (level <= 7) return { tiers: [1], grades: [1, 2] };
+    if (level <= 12) return { tiers: [1, 2], grades: [2, 3] };
+    if (level <= 18) return { tiers: [2], grades: [3, 4] };
+    if (level <= 25) return { tiers: [2, 3], grades: [4, 5] };
+    return { tiers: [3], grades: [5, 6] };
+  }
+  function drawQuestion(tier, forceSubject) {
     var bank = window.QUESTION_BANK || [];
-    var subj = pick(D.SUBJECT_ORDER);
+    var locked = !!(forceSubject && D.SUBJECT_ORDER.indexOf(forceSubject) >= 0);
+    var subj = locked ? forceSubject : pick(D.SUBJECT_ORDER);
     var recent = state.recentQuestions || [];
-    function pool(t, s, avoidRecent) {
+    var floorTier = tier || 1;
+    var am = battle ? activeMon() : null;
+    var ld = levelDifficulty(am ? am.level : 1);
+    var levelTier = Math.min.apply(null, ld.tiers);
+    var effTier = Math.max(floorTier, levelTier);
+    // 允許的難度：等級區間內且不低於樓層難度；樓層較高時以樓層為準
+    var allowed = ld.tiers.filter(function (t) { return t >= floorTier; });
+    if (!allowed.length) allowed = [Math.max(floorTier, Math.max.apply(null, ld.tiers))];
+    var gradeFloor = floorTier > Math.max.apply(null, ld.tiers);
+    function pickFrom(list) { return list.length ? list : null; }
+    function filt(s, tiers, grades, avoidRecent) {
       return bank.filter(function (q) {
-        return q.tier === t && q.subject === s && (!avoidRecent || recent.indexOf(q.id) < 0);
+        return q.subject === s && tiers.indexOf(q.tier) >= 0 &&
+          (!grades || grades.indexOf(q.grade) >= 0) &&
+          (!avoidRecent || recent.indexOf(q.id) < 0);
       });
     }
-    var list = pool(tier, subj, true);
-    if (!list.length) {
-      var others = D.SUBJECT_ORDER.filter(function (s) { return s !== subj; });
-      for (var i = 0; i < others.length && !list.length; i++) {
-        var cand = pool(tier, others[i], true);
-        if (cand.length) { list = cand; subj = others[i]; }
+    var subjects = locked ? [subj] : [subj].concat(D.SUBJECT_ORDER.filter(function (x) { return x !== subj; }));
+    var list = null;
+    for (var pass = 0; pass < 2 && !list; pass++) {
+      var avoid = pass === 0;
+      for (var i = 0; i < subjects.length && !list; i++) {
+        var sj = subjects[i];
+        list = pickFrom(filt(sj, allowed, gradeFloor ? null : ld.grades, avoid)) ||
+               pickFrom(filt(sj, allowed, null, avoid)) ||
+               pickFrom(filt(sj, [effTier], null, avoid));
+        if (list) subj = sj;
       }
     }
-    if (!list.length) list = pool(tier, subj, false);
-    if (!list.length) list = bank.filter(function (q) { return q.tier === tier; });
-    if (!list.length) list = bank;
+    if (!list && locked) list = pickFrom(bank.filter(function (q) { return q.subject === subj; }));
+    if (!list) list = pickFrom(bank.filter(function (q) { return allowed.indexOf(q.tier) >= 0; }));
+    if (!list) list = bank;
     var q = shuffleOptions(pick(list));
+    q._effTier = effTier;
     recent.push(q.id);
     while (recent.length > CFG.RECENT_QUESTION_MEMORY) recent.shift();
     state.recentQuestions = recent;
@@ -768,7 +818,8 @@
       '<div class="pxbox camp-party" id="camp-party"></div>' +
       '<div class="camp-actions">' +
       '<button class="btn btn-primary enter-btn" id="enter-node">進入選中節點</button>' +
-      '<button class="btn" id="btn-rest">休息（全體回復）</button>' +
+      '<button class="btn grind-btn" id="btn-grind" title="在目前樓層反覆挑戰野生怪物，不會前進地圖">🔁 同層刷怪</button>' +
+      '<button class="btn" id="btn-rest">休息回復</button>' +
       '<button class="btn" id="btn-shop">🪙 商店</button>' +
       '<button class="btn" id="btn-party">隊伍／保管箱</button>' +
       '<button class="btn" id="btn-dex">精靈圖鑑</button>' +
@@ -804,6 +855,10 @@
       if (!id || state.climbAvailable.indexOf(id) < 0) { toast("請先在地圖上點選可前往的節點"); return; }
       window.SFX.play("start");
       enterClimbNode(id);
+    };
+    if ($("#btn-grind")) $("#btn-grind").onclick = function () {
+      window.SFX.play("start");
+      startGrindBattle();
     };
     $("#btn-rest").onclick = function () {
       var bonus = hasRelic("heal_amulet") ? 0.1 : 0;
@@ -1004,6 +1059,65 @@
     renderHub(opts.message || null);
   }
 
+  /* 同層刷怪：目前所在樓層（尚未進入任何節點時＝第 1 列） */
+  function grindRow() {
+    var node = state.climbNode ? findClimbNode(state.climbNode) : null;
+    return node ? node.row : 0;
+  }
+  function startGrindBattle(row) {
+    if (state.party.every(function (m) { return m.hp <= 0; })) {
+      renderHub();
+      toast("夥伴們都累壞了，先按「休息」回復吧！");
+      return;
+    }
+    if (row == null) row = grindRow();
+    var diff = window.Climb.difficultyFor(state.climbAct, row, "monster");
+    var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
+    var sid = pool[randInt(pool.length)];
+    var enemy = makeEnemy(sid, diff.level);
+    state.dexSeen[sid] = true;
+    var first = 0;
+    for (var i = 0; i < state.party.length; i++) if (state.party[i].hp > 0) { first = i; break; }
+    battle = {
+      floor: (state.climbAct - 1) * 20 + (row + 1),
+      climbNodeId: null,
+      isGrind: true,
+      grindRow: row,
+      climbType: "monster",
+      tier: diff.tier,
+      boss: false,
+      waves: [enemy],
+      waveIndex: 0,
+      enemy: enemy,
+      active: first,
+      phase: "intro",
+      action: null,
+      tactic: null,
+      question: null,
+      attempt: 1,
+      wrongChoices: [],
+      cutUsed: false,
+      hintUsed: false,
+      shield: hasRelic("iron_mirror") ? 0.25 : 0,
+      focus: 0,
+      pStages: { atk: 0, def: 0, spd: 0 },
+      eStages: { atk: 0, def: 0, spd: 0 },
+      protect: false,
+      goldEarned: 0,
+      firstTryBonus: 0,
+      over: false,
+      stats: { correct: 0, wrong: 0 },
+      log: "",
+      secondWindUsed: false,
+      subjectProc: {}
+    };
+    renderBattle();
+    var intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪」——野生的 " + SPECIES[enemy.sid].name + " 出現了！（刷怪不會前進地圖）";
+    say(intro, function () {
+      say("去吧！" + SPECIES[activeMon().sid].name + "！", function () { showCommands(); });
+    });
+  }
+
   function startClimbBattle(node) {
     var diff = window.Climb.difficultyFor(state.climbAct, node.row, node.type);
     var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
@@ -1148,7 +1262,7 @@
 
   function doClimbTreasure(node) {
     var rng = window.Climb.mulberry32((state.climbSeed || 1) ^ (node.row * 999 + state.climbAct * 77 + state.climbPath.length));
-    var gold = 40 + Math.floor(rng() * 50) + state.climbAct * 15;
+    var gold = 4 + Math.floor(rng() * 4) + state.climbAct; // v3.3：約 5～10 金幣
     state.gold += gold;
     var rid = window.Climb.randomRelicId(rng, state.relics);
     grantRelic(rid, true);
@@ -1187,7 +1301,7 @@
       { t: "發現補品，全體回復 35% HP", fn: function () {
         state.party.forEach(function (m) { m.hp = Math.min(maxHp(m), m.hp + Math.round(maxHp(m) * 0.35)); });
       }},
-      { t: "拾獲金幣", fn: function () { var g = 30 + state.climbAct * 20; state.gold += g; toast("🪙 +" + g); } },
+      { t: "拾獲金幣", fn: function () { var g = 3 + state.climbAct * 2; state.gold += g; toast("🪙 +" + g); } },
       { t: "獲得一張刪去卡", fn: function () { state.bag.cutcard = (state.bag.cutcard || 0) + 1; } },
       { t: "獲得提示卡", fn: function () { state.bag.hintcard = (state.bag.hintcard || 0) + 1; } }
     ];
@@ -1497,15 +1611,16 @@
     var body = '<div class="cycle">' + names.map(function (n, i) {
       return esc(n) + (i < names.length - 1 ? " → " : " → " + esc(names[0]));
     }).join("") + "</div>" +
-      "<p style='text-align:center;font-size:14px'>實線循環是基本克制（2×）；另外還有「隔一屬」的克制，所以複合屬性相乘時可能出現 4×（超級絕佳）或 0.25×（幾乎無效）！本系招式還有 1.5× STAB。</p>" +
+      "<p style='text-align:center;font-size:14px'>實線循環是基本克制（" + CFG.TYPE_MULTIPLIER.SUPER + "×）；另外還有「隔一屬」的克制，所以複合屬性相乘時可能出現 " + (CFG.TYPE_MULTIPLIER.SUPER * CFG.TYPE_MULTIPLIER.SUPER).toFixed(2).replace(/0$/, "") + "×（超級絕佳）或 0.25×（幾乎無效）！本系招式還有 " + CFG.STAB_MULT + "× STAB。</p>" +
       '<table class="chart-table"><tr><th>攻擊＼防禦</th>' + names.map(function (n) { return "<th>" + n + "</th>"; }).join("") + "</tr>" +
       els.map(function (att) {
         return "<tr><th>" + elementName(att) + "</th>" + els.map(function (def) {
           var m = typePairMult(att, def);
-          var t = m > 1 ? "◎ 2×" : m < 1 ? "△ 0.5×" : "－";
+          var t = m > 1 ? "◎ " + m + "×" : m < 1 ? "△ " + m + "×" : "－";
           return "<td>" + t + "</td>";
         }).join("") + "</tr>";
       }).join("") + "</table>";
+    body += "<p style='text-align:center;font-size:15px;font-weight:800'>屬性與科目對照：" + elementSubjectMapLine() + "</p>";
     modal("屬性相剋表", body);
   }
 
@@ -1762,6 +1877,9 @@
     battle.phase = "command";
     battle.action = null;
     battle.tactic = null;
+    battle.skillElement = null;
+    battle.normalAttack = false;
+    battle.forcedSubject = null;
     battle.question = null;
     battle.cutUsed = false;
     battle.hintUsed = false;
@@ -1770,6 +1888,7 @@
     var bb = $("#battle-bottom");
     var m = activeMon();
     var fullHp = m.hp >= maxHp(m);
+    var healOk = canUseElementSkill(m, HEAL_ELEMENT);
     var capOk = canCapture();
     var capTitle = (battle.boss && battle.waveIndex === battle.waves.length - 1) ? "頭目無法捕捉" : capOk ? "捕捉" : "敵方 HP 低於 " + Math.round(CFG.CAPTURE_HP_RATIO * 100) + "% 才能捕捉";
     bb.innerHTML =
@@ -1777,7 +1896,7 @@
       '<div class="cmd-grid v2" id="cmd-grid">' +
       '<button class="btn cmd-attack" data-cmd="attack" id="cmd-attack"><span class="key">1</span>攻擊</button>' +
       '<button class="btn cmd-defend" data-cmd="defend" id="cmd-defend"><span class="key">2</span>防禦</button>' +
-      '<button class="btn cmd-heal" data-cmd="heal" id="cmd-heal"' + (fullHp ? ' disabled title="HP 已滿"' : "") + '><span class="key">3</span>治療</button>' +
+      '<button class="btn cmd-heal" data-cmd="heal" id="cmd-heal"' + (!healOk ? ' disabled title="只有水屬性精靈才能使用治療"' : fullHp ? ' disabled title="HP 已滿"' : "") + '><span class="key">3</span>治療' + (healOk ? '<small class="el-subj">（' + elementSubjectLabel(HEAL_ELEMENT) + '）</small>' : '<small class="need-el">（需' + elementName(HEAL_ELEMENT) + '屬・' + subjectShortName(D.ELEMENT_SUBJECT[HEAL_ELEMENT]) + '）</small>') + '</button>' +
       '<button class="btn cmd-tactic" data-cmd="tactic" id="cmd-tactic"><span class="key">4</span>特技</button>' +
       '<button class="btn cmd-item" data-cmd="item" id="cmd-item"><span class="key">5</span>道具</button>' +
       '<button class="btn cmd-catch" data-cmd="capture" id="cmd-capture"' + (capOk ? "" : " disabled") + ' title="' + capTitle + '"><span class="key">6</span>捕捉</button>' +
@@ -1790,6 +1909,11 @@
         if (cmd === "switch") { openSwitch(false); return; }
         if (cmd === "tactic") { openTactics(); return; }
         if (cmd === "item") { openBattleItems(); return; }
+        if (cmd === "attack") { openAttackSkills(); return; }
+        if (cmd === "heal" && !canUseElementSkill(activeMon(), HEAL_ELEMENT)) {
+          toast("只有" + elementName(HEAL_ELEMENT) + "屬性的精靈才能使用治療！");
+          return;
+        }
         startQuestion(cmd);
       };
     });
@@ -1797,6 +1921,82 @@
   }
 
   var ACTION_NAMES = { attack: "攻擊", defend: "防禦", heal: "治療", capture: "捕捉", tactic: "特技" };
+
+  /* ===== v3.3 屬性特殊技能：只有種族屬性相符的精靈才能使用 ===== */
+  var HEAL_ELEMENT = "water"; // 治療是水屬性特殊技能
+  var ELEMENT_SKILLS = [
+    { element: "thunder", name: "雷電衝擊" },
+    { element: "water",   name: "水之波動" },
+    { element: "wind",    name: "旋風斬" },
+    { element: "grass",   name: "葉刃飛舞" },
+    { element: "earth",   name: "大地投石" }
+  ];
+  var TACTIC_ELEMENT = { para: "thunder", poison: "grass" }; // 有明確屬性的特技
+  function canUseElementSkill(mon, el) {
+    if (!el) return true;
+    return typesOf(mon).indexOf(el) >= 0;
+  }
+  function skillElementFor(mon, chosen) {
+    var types = typesOf(mon);
+    if (chosen && types.indexOf(chosen) >= 0) return chosen;
+    return types[0];
+  }
+  function subjectShortName(subjectKey) {
+    return subjectKey === "science" ? "自然" : (SUBJECTS[subjectKey] ? SUBJECTS[subjectKey].name : subjectKey);
+  }
+  function elementSubjectLabel(el) {
+    var sj = D.ELEMENT_SUBJECT[el];
+    return elementName(el) + "・" + subjectShortName(sj);
+  }
+  function elementSubjectMapLine() {
+    return ["thunder", "water", "wind", "grass", "earth"].map(function (el) {
+      return elementName(el) + "＝" + subjectShortName(D.ELEMENT_SUBJECT[el]);
+    }).join("｜");
+  }
+  function openAttackSkills() {
+    battle.phase = "skill";
+    var m = activeMon();
+    var types = typesOf(m);
+    var bb = $("#battle-bottom");
+    bb.innerHTML = '<div class="pxbox msgbox"><b>' + esc(SPECIES[m.sid].name) + '</b> 選擇特殊技能（屬性：' +
+      types.map(elementName).join("／") + '）<br><span style="font-size:13px">使用對應屬性特殊技能時，只會出該屬性對應科目的題目；「普通攻擊」則會從五科隨機出題。</span><br><span class="el-subj-map">' + elementSubjectMapLine() + '</span></div>' +
+      '<div class="skill-list" id="skill-list"></div>';
+    var list = $("#skill-list");
+    var nb = document.createElement("button");
+    nb.className = "btn skill-btn skill-normal";
+    nb.id = "skill-normal";
+    nb.innerHTML = "<b>普通攻擊</b>（無屬性）<br><small>五科隨機出題</small>";
+    nb.onclick = function () {
+      window.SFX.play("select");
+      battle.skillElement = null;
+      battle.normalAttack = true;
+      battle.forcedSubject = null;
+      startQuestion("attack");
+    };
+    list.appendChild(nb);
+    ELEMENT_SKILLS.forEach(function (sk) {
+      var ok = canUseElementSkill(m, sk.element);
+      var b = document.createElement("button");
+      b.className = "btn skill-btn";
+      b.id = "skill-" + sk.element;
+      b.setAttribute("data-element", sk.element);
+      b.disabled = !ok;
+      b.innerHTML = "<b>" + esc(sk.name) + "</b><br><span class=\"el-subj\">（" + elementSubjectLabel(sk.element) + "）</span>" + (ok ? "" : "<small class=\"need-el\">（需" + elementName(sk.element) + "屬）</small>");
+      b.onclick = function () {
+        if (!canUseElementSkill(activeMon(), sk.element)) { toast("只有" + elementName(sk.element) + "屬性的精靈才能使出「" + sk.name + "」！"); return; }
+        window.SFX.play("select");
+        battle.skillElement = sk.element;
+        battle.normalAttack = false;
+        startQuestion("attack");
+      };
+      list.appendChild(b);
+    });
+    var back = document.createElement("button");
+    back.className = "btn"; back.textContent = "返回";
+    back.onclick = function () { window.SFX.play("cursor"); showCommands(); };
+    back.classList.add("skill-back");
+    $("#battle-bottom").appendChild(back);
+  }
 
   function openTactics() {
     battle.phase = "tactic";
@@ -1806,8 +2006,15 @@
     D.TACTICS.forEach(function (t) {
       var b = document.createElement("button");
       b.className = "btn";
-      b.innerHTML = "<b>" + esc(t.name) + "</b>（優先度 " + (t.priority > 0 ? "+" : "") + t.priority + "）<br><span style='font-size:13px'>" + esc(t.desc) + "</span>";
+      var tEl = TACTIC_ELEMENT[t.id];
+      var tOk = canUseElementSkill(activeMon(), tEl);
+      b.disabled = !tOk;
+      b.id = "tactic-" + t.id;
+      b.innerHTML = "<b>" + esc(t.name) + "</b>（優先度 " + (t.priority > 0 ? "+" : "") + t.priority + "）" +
+        (tEl ? "<span class=\"el-subj\">（" + elementSubjectLabel(tEl) + "）</span>" : "") + (tOk ? "" : "<small class='need-el'>（需" + elementName(tEl) + "屬）</small>") +
+        "<br><span style='font-size:13px'>" + esc(t.desc) + "</span>";
       b.onclick = function () {
+        if (!canUseElementSkill(activeMon(), TACTIC_ELEMENT[t.id])) { toast("只有" + elementName(TACTIC_ELEMENT[t.id]) + "屬性的精靈才能使用「" + t.name + "」！"); return; }
         window.SFX.play("select");
         battle.tactic = t.id;
         startQuestion("tactic");
@@ -1834,11 +2041,11 @@
       b.onclick = function () { window.SFX.play("select"); fn(); };
       list.appendChild(b);
     }
-    addItem("potion", "回復藥水（回復 50% HP）", function () {
+    addItem("potion", "回復藥水（回復 " + Math.round((CFG.POTION_HEAL_RATIO || 0.5) * 100) + "% HP）", function () {
       var m = activeMon();
       if (m.hp >= maxHp(m)) { toast("HP 已滿"); return; }
       state.bag.potion--;
-      var heal = Math.max(1, Math.round(maxHp(m) * 0.5));
+      var heal = Math.max(1, Math.round(maxHp(m) * (CFG.POTION_HEAL_RATIO || 0.5)));
       m.hp = Math.min(maxHp(m), m.hp + heal);
       window.SFX.play("heal"); updateHuds();
       say(SPECIES[m.sid].name + " 回復了 " + heal + " 點 HP！", function () { enemyTurn(); });
@@ -1909,9 +2116,21 @@
     $("#ball-no").onclick = function () { openBattleItems(); };
   }
 
+  /* v3.3：屬性特殊技能只出該屬性對應科目的題目；普通攻擊／防禦／捕捉／非屬性特技五科隨機 */
+  function forcedSubjectFor(action) {
+    if (action === "attack") return battle.skillElement ? (D.ELEMENT_SUBJECT[battle.skillElement] || null) : null;
+    if (action === "heal") return D.ELEMENT_SUBJECT[HEAL_ELEMENT] || "chinese";
+    if (action === "tactic") {
+      var el = TACTIC_ELEMENT[battle.tactic];
+      return el ? (D.ELEMENT_SUBJECT[el] || null) : null;
+    }
+    return null;
+  }
   function startQuestion(action) {
     battle.action = action;
-    battle.question = drawQuestion(battle.tier);
+    if (action !== "attack") { battle.skillElement = null; battle.normalAttack = false; }
+    battle.forcedSubject = forcedSubjectFor(action);
+    battle.question = drawQuestion(battle.tier, battle.forcedSubject);
     battle.attempt = 1;
     battle.wrongChoices = [];
     battle.cutUsed = false;
@@ -1935,7 +2154,7 @@
       '<div class="quiz-panel" id="quiz-panel">' +
       '<div class="pxbox quiz-q">' +
       '<div class="quiz-meta"><span class="tag" style="background:#2f3a5c;color:#ffd84a">行動：' + esc(actLabel) + "</span>" +
-      subjectTag(q.subject) + '<span class="tag tier-' + q.tier + '">' + D.TIER_NAMES[q.tier] + "</span></div>" +
+      subjectTag(q.subject) + '<span class="tag tier-' + q.tier + '">' + D.TIER_NAMES[q.tier] + "</span>" + (q.grade ? '<span class="tag grade-tag">小' + ["", "一", "二", "三", "四", "五", "六"][q.grade] + "</span>" : "") + "</div>" +
       '<div class="quiz-text" id="quiz-text">' + esc(q.question) + "</div>" +
       '<div class="quiz-hint" id="quiz-hint">' + (battle.attempt === 2 ? "再試一次！這次答對的話，效果會減半。" : "選出正確答案（可按鍵盤 1–4）") + "</div>" +
       '<div class="quiz-helpers" id="quiz-helpers">' +
@@ -2165,7 +2384,13 @@
   function runPlayerAction(factor, prefix, subj, then) {
     if (battle.action === "attack") doAttack(factor, prefix, subj, then);
     else if (battle.action === "defend") doDefend(factor < 1, prefix, then);
-    else if (battle.action === "heal") doHeal(factor, prefix, battle.question.subject, then);
+    else if (battle.action === "heal") {
+      if (!canUseElementSkill(activeMon(), HEAL_ELEMENT)) {
+        say(SPECIES[activeMon().sid].name + " 不是" + elementName(HEAL_ELEMENT) + "屬性，無法使用治療！", function () { showCommands(); });
+        return;
+      }
+      doHeal(factor, prefix, battle.question.subject, then);
+    }
     else if (battle.action === "capture") doCapture(factor < 1, prefix, then);
     else if (battle.action === "tactic") doTactic(factor, prefix, subj, then);
     else then();
@@ -2174,24 +2399,25 @@
   function doAttack(factor, prefix, subj, then) {
     then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
     var m = activeMon(), e = battle.enemy;
-    var attEl = subj.element;
+    var normal = !!battle.normalAttack || !battle.skillElement;
+    var attEl = normal ? null : skillElementFor(m, battle.skillElement);
     var defTypes = typesOf(e);
-    var ef = effectiveness(attEl, defTypes);
-    var stab = hasSTAB(m, attEl);
+    var ef = normal ? { mult: 1, label: "" } : effectiveness(attEl, defTypes);
+    var stab = normal ? false : hasSTAB(m, attEl);
     var focusBonus = 1 + battle.focus * CFG.FOCUS_DAMAGE_BONUS;
     battle.focus = 0;
-    var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4)
+    var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4) * (CFG.DAMAGE_SCALE || 1)
       * ef.mult * factor * focusBonus * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
     if (battle._dmgBonus) dmg *= (1 + battle._dmgBonus);
     battle._dmgBonus = 0;
     dmg = Math.max(1, Math.round(dmg));
     e.hp = Math.max(0, e.hp - dmg);
-    var moveName = { thunder: "雷電衝擊", water: "水之波動", wind: "旋風斬", grass: "葉刃飛舞", earth: "大地投石" }[attEl];
+    var moveName = normal ? "普通攻擊" : { thunder: "雷電衝擊", water: "水之波動", wind: "旋風斬", grass: "葉刃飛舞", earth: "大地投石" }[attEl];
     var badges = (stab ? '<span class="log-badge">本系加成！</span>' : "") +
       (ef.label ? '<span class="log-badge">' + ef.label + "</span>" : "");
     window.SFX.play("attack");
     say(prefix + SPECIES[m.sid].name + " 使出" + moveName + "！" + badges.replace(/<[^>]+>/g, " "), function () {
-      animateAttack(attEl, "enemy", ef.mult > 1).then(function () {
+      animateAttack(attEl || "normal", "enemy", ef.mult > 1).then(function () {
         updateHuds();
         say("造成 " + dmg + " 點傷害！" + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
           if (e.hp <= 0) { onEnemyDefeated(); return; }
@@ -2218,7 +2444,7 @@
   function doHeal(factor, prefix, subject, then) {
     then = then || function () { showEvolutionThen(function () { enemyTurn(); }); };
     var m = activeMon();
-    var ratio = CFG.HEAL_RATIO + (subject === "chinese" ? CFG.WATER_HEAL_BONUS : 0) + ((subject === "chinese" && hasRelic("chi_badge")) ? 0.15 : 0);
+    var ratio = CFG.HEAL_RATIO + (subject === "chinese" ? CFG.WATER_HEAL_BONUS : 0) + ((subject === "chinese" && hasRelic("chi_badge")) ? (CFG.CHI_BADGE_HEAL_BONUS != null ? CFG.CHI_BADGE_HEAL_BONUS : 0.15) : 0);
     var amount = Math.max(1, Math.round(maxHp(m) * ratio * factor));
     var before = m.hp;
     m.hp = Math.min(maxHp(m), m.hp + amount);
@@ -2285,12 +2511,16 @@
 
   function applyTactic(t, factor, subj, then) {
     var m = activeMon(), e = battle.enemy;
+    if (!canUseElementSkill(m, TACTIC_ELEMENT[t.id])) {
+      say(SPECIES[m.sid].name + " 不是" + elementName(TACTIC_ELEMENT[t.id]) + "屬性，無法使用「" + t.name + "」！", function () { showEvolutionThen(then); });
+      return;
+    }
     if (t.kind === "attack") {
-      var attEl = subj.element;
+      var attEl = skillElementFor(m, null); // 先制攻擊使用自己的屬性
       var ef = effectiveness(attEl, typesOf(e));
       var stab = hasSTAB(m, attEl);
       var power = t.power || CFG.QUICK_STRIKE_POWER;
-      var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4)
+      var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4) * (CFG.DAMAGE_SCALE || 1)
         * ef.mult * factor * power * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
       dmg = Math.max(1, Math.round(dmg));
       e.hp = Math.max(0, e.hp - dmg);
@@ -2336,14 +2566,28 @@
     then();
   }
 
+  /* v3.3 金幣經濟：初級怪 1 金幣、普通精靈球 5 金幣 */
   function calcMonsterGold(enemy) {
-    var floorNum = battle.floor || 1;
-    var g = CFG.GOLD_FLOOR_BASE + enemy.level * CFG.GOLD_PER_LEVEL + Math.min(floorNum, 40) * 2;
-    if (SPECIES[enemy.sid].line === "boss" || battle.boss) g = Math.round(g * CFG.GOLD_BOSS_MULT);
-    if (enemy._elite) g = Math.round(g * 1.5);
-    if (enemy._burnElite) g = Math.round(g * 1.2);
-    if (typeof hasRelic === "function" && hasRelic("gold_watch")) g = Math.round(g * 1.25);
-    return Math.max(10, Math.round(g));
+    var act = state.climbAct || 1;
+    var row = 0;
+    if (battle.isGrind) row = battle.grindRow || 0;
+    else if (battle.climbNodeId) {
+      var n = findClimbNode(battle.climbNodeId);
+      if (n) row = n.row || 0;
+    } else {
+      row = Math.max(0, (battle.floor || 1) - 1) % 20;
+    }
+    var late = row >= 8;
+    var g;
+    if (act <= 1) g = late ? 2 : 1;
+    else if (act === 2) g = late ? 3 : 2;
+    else if (act === 3) g = late ? 4 : 3;
+    else g = 4;
+    var isBoss = SPECIES[enemy.sid].line === "boss" || (battle.boss && battle.waves && battle.waveIndex === battle.waves.length - 1);
+    if (isBoss) g = act <= 1 ? 8 : act === 2 ? 10 : 12;
+    else if (enemy._elite || enemy._burnElite) g = Math.min(6, g + 3);
+    if (typeof hasRelic === "function" && hasRelic("gold_watch")) g = Math.ceil(g * 1.25);
+    return Math.max(1, g);
   }
 
   function onEnemyDefeated() {
@@ -2358,7 +2602,7 @@
     if (hasRelic("gauntlet_band") && battle.waves.length > 1) {
       var am = activeMon();
       if (am && am.hp > 0) {
-        var heal = Math.max(1, Math.round(maxHp(am) * 0.10));
+        var heal = Math.max(1, Math.round(maxHp(am) * (CFG.GAUNTLET_HEAL_RATIO || 0.10)));
         am.hp = Math.min(maxHp(am), am.hp + heal);
         updateHuds();
       }
@@ -2459,7 +2703,7 @@
     var attEl = primaryElement(e.sid);
     var ef = effectiveness(attEl, typesOf(m));
     var strong = isBossNow && Math.random() < 0.3;
-    var dmg = (battleAtk(e, battle.eStages) * 1.25 + 3 - battleDef(m, battle.pStages) * 0.4)
+    var dmg = (battleAtk(e, battle.eStages) * 1.25 + 3 - battleDef(m, battle.pStages) * 0.4) * (CFG.ENEMY_DAMAGE_SCALE || CFG.DAMAGE_SCALE || 1)
       * ef.mult * (strong ? 1.4 : 1) * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
     var shielded = battle.shield;
     if (shielded) dmg = dmg * (1 - shielded);
@@ -2577,7 +2821,7 @@
     var climbNode = battle.climbNodeId ? findClimbNode(battle.climbNodeId) : null;
 
     // legacy floor tracking (compat)
-    if (!climbNode) {
+    if (!climbNode && !battle.isGrind) {
       if (state.clearedFloors.indexOf(floor) < 0) state.clearedFloors.push(floor);
       if (floor >= state.unlockedFloor && floor < CFG.TOTAL_FLOORS) state.unlockedFloor = floor + 1;
       if (floor === CFG.FINAL_BOSS_FLOOR) state.champion = true;
@@ -2630,7 +2874,10 @@
       (climbNode && climbNode.type === "burn_elite" ? "<br>🔥 火焰鑰匙 +1" : "") +
       "</div>" +
       evoSummaryHtml() +
-      '<button class="btn btn-primary" id="result-ok">繼續前進</button>';
+      '<div class="result-btns">' +
+      '<button class="btn btn-primary" id="result-ok">' + (battle.isGrind ? "回到營地" : "繼續前進") + "</button>" +
+      (canGrindAgain(climbNode) ? '<button class="btn" id="result-grind">🔁 同層再刷一場</button>' : "") +
+      "</div>";
     screenEl.appendChild(ov);
     $("#win-sprite").appendChild(spriteEl(SPECIES[activeMon().sid].sprite, 5));
     $("#result-ok").onclick = function () {
@@ -2649,6 +2896,23 @@
       }
     };
     $("#result-ok").focus();
+    if ($("#result-grind")) {
+      var againRow = battle.isGrind ? (battle.grindRow || 0) : (climbNode ? climbNode.row : grindRow());
+      var wonNode = battle.isGrind ? null : climbNode;
+      $("#result-grind").onclick = function () {
+        window.SFX.play("start");
+        battle = null;
+        // 一般怪物戰勝利後再刷：先照常完成該節點（地圖前進、不會重複領獎），再在同一層刷怪
+        if (wonNode) completeClimbNode(wonNode, { stay: true });
+        startGrindBattle(againRow);
+      };
+    }
+  }
+
+  /* 只有一般怪物戰或刷怪戰的勝利畫面提供「同層再刷一場」（頭目／精英／火焰精英不提供） */
+  function canGrindAgain(climbNode) {
+    if (battle.isGrind) return true;
+    return !!(climbNode && climbNode.type === "monster");
   }
 
   function evoSummaryHtml() {
@@ -2758,7 +3022,7 @@
       var c = state.subjectCorrect[s] || 0;
       var lv = subjectMasteryLevel(c);
       var pct = Math.min(100, Math.round(c / nextNeed * 100));
-      return '<div style="display:grid;grid-template-columns:5.5em 1fr 3.2em;gap:6px;align-items:center;margin:3px 0">' +
+      return '<div class="fs-row" style="display:grid;grid-template-columns:5.5em 1fr 3.2em;gap:6px;align-items:center;margin:3px 0">' +
         '<span style="font-weight:800;font-size:13px">' + SUBJECTS[s].name + "</span>" +
         '<div class="evo-bar"><i style="width:' + pct + '%;background:' + SUBJECTS[s].color + '"></i></div>' +
         '<span style="font-size:12px;font-weight:700">' + c + "題</span></div>";
@@ -2767,8 +3031,8 @@
     return '<div class="pxbox" style="padding:8px;margin-top:8px" id="five-subject-box">' +
       "<b>五科進度・" + masteryRankName(rank) + "</b>" +
       '<span class="talent-badge" style="margin-left:6px">全體能力 ×' + masteryBonusMult().toFixed(2) + "</span>" +
-      "<div style='font-size:12px;color:#5a5548;margin:4px 0'>五科都練到下一個門檻（每人至少 " + nextNeed + " 題答對）會再變強！現在較少練：" + weak + "</div>" +
-      rows + "</div>";
+      "<div class='fs-hint' style='font-size:12px;color:#5a5548;margin:4px 0'>五科都練到下一個門檻（每人至少 " + nextNeed + " 題答對）會再變強！現在較少練：" + weak + "</div>" +
+      '<div class="fs-rows">' + rows + "</div></div>";
   }
 
   /* ---------- 動畫特效 ---------- */

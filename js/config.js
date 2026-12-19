@@ -23,8 +23,8 @@
     CLIMB_ACTS: 3,
     CLIMB_ROWS: 15,
     CLIMB_KEYS_FOR_FINALE: 3,
-    RETRAIN_BASE_COST: 75,
-    RETRAIN_COST_STEP: 25,
+    RETRAIN_BASE_COST: 20,
+    RETRAIN_COST_STEP: 6,
 
 
     EVOLUTION: {
@@ -34,12 +34,16 @@
 
     // 屬性相剋倍率（v2：2×／0.5×，複合屬性可疊成 4×／0.25×）
     TYPE_MULTIPLIER: {
-      SUPER: 2.0,
+      SUPER: 1.4,
       NOT_VERY: 0.5,
       NORMAL: 1.0
     },
 
-    STAB_MULT: 1.5,
+    STAB_MULT: 1.25,
+
+    // v3.3 全面調低傷害：同等級普通攻擊約扣 22–32% HP，克制＋本系也不易一擊打倒野生精靈
+    DAMAGE_SCALE: 0.33,
+    ENEMY_DAMAGE_SCALE: 0.45,
 
     SECOND_TRY_FACTOR: 0.5,
     SECOND_TRY_CAPTURE_RATE: 0.6,
@@ -50,8 +54,11 @@
     DEFEND_FOCUS_GAIN: 1,
     FOCUS_DAMAGE_BONUS: 0.25,
 
-    HEAL_RATIO: 0.35,
-    WATER_HEAL_BONUS: 0.10,
+    HEAL_RATIO: 0.20,
+    WATER_HEAL_BONUS: 0.06,
+    POTION_HEAL_RATIO: 0.28,
+    CHI_BADGE_HEAL_BONUS: 0.08,
+    GAUNTLET_HEAL_RATIO: 0.06,
 
     DAMAGE_RANDOM_MIN: 0.9,
     DAMAGE_RANDOM_MAX: 1.1,
@@ -61,12 +68,12 @@
     RECENT_QUESTION_MEMORY: 40,
 
     // 金幣
-    GOLD_START: 80,
+    GOLD_START: 5,
     GOLD_FLOOR_BASE: 28,
     GOLD_PER_LEVEL: 3,
     GOLD_BOSS_MULT: 3.2,
-    GOLD_FIRST_TRY_BONUS: 10,
-    GOLD_GAUNTLET_BONUS: 40,
+    GOLD_FIRST_TRY_BONUS: 1,
+    GOLD_GAUNTLET_BONUS: 2,
 
     // 狀態
     BURN_DOT: 1 / 12,
@@ -225,19 +232,19 @@
   var TIER_NAMES = { 1: "初階", 2: "中階", 3: "高階" };
 
   var SHOP = [
-    { id: "ball_poke",  name: "精靈球",     price: 20,  cat: "ball",  desc: "最基本的捕捉球（×1.0）。沒有球時會免費送 1 顆防卡關。" },
-    { id: "ball_great", name: "超級球",     price: 60,  cat: "ball",  desc: "捕捉率較高（×1.5）。" },
-    { id: "ball_ultra", name: "高級球",     price: 120, cat: "ball",  desc: "高級捕捉球（×2.2）。" },
-    { id: "potion",     name: "回復藥水",   price: 35,  cat: "heal",  desc: "戰鬥中免答題，回復最大 HP 的 50%。" },
-    { id: "fullcure",   name: "萬能解藥",   price: 30,  cat: "heal",  desc: "解除灼傷、麻痺、中毒、睡眠。" },
-    { id: "cutcard",    name: "刪去卡",     price: 40,  cat: "quiz",  desc: "答題時刪去 2 個錯誤選項（每題限用一次）。" },
-    { id: "hintcard",   name: "解題提示卡", price: 30,  cat: "quiz",  desc: "答題時顯示關鍵提示（不直接講答案字母）。" },
-    { id: "vit_hp",     name: "體力增強劑", price: 80,  cat: "ev",    stat: "hp",  desc: "選一隻夥伴，HP 努力值 ＋20（受上限限制）。" },
-    { id: "vit_atk",    name: "攻擊增強劑", price: 80,  cat: "ev",    stat: "atk", desc: "選一隻夥伴，攻擊努力值 ＋20。" },
-    { id: "vit_def",    name: "防禦增強劑", price: 80,  cat: "ev",    stat: "def", desc: "選一隻夥伴，防禦努力值 ＋20。" },
-    { id: "vit_spd",    name: "速度增強劑", price: 80,  cat: "ev",    stat: "spd", desc: "選一隻夥伴，速度努力值 ＋20。" },
-    { id: "evo_stone",  name: "進化結晶",   price: 200, cat: "evo",   desc: "讓尚未滿階的精靈該科答對進度 ＋5（可能觸發進化）。" },
-    { id: "retrain",    name: "再訓練服務", price: 75,  cat: "service", desc: "選一隻夥伴：重置努力值並重抽性格（每次使用價格會上升）。" }
+    { id: "ball_poke",  name: "精靈球",     price: 5,  cat: "ball",  desc: "最基本的捕捉球（×1.0）。沒有球時會免費送 1 顆防卡關。" },
+    { id: "ball_great", name: "超級球",     price: 15,  cat: "ball",  desc: "捕捉率較高（×1.5）。" },
+    { id: "ball_ultra", name: "高級球",     price: 30, cat: "ball",  desc: "高級捕捉球（×2.2）。" },
+    { id: "potion",     name: "回復藥水",   price: 10,  cat: "heal",  desc: "戰鬥中免答題，回復最大 HP 的 28%。" },
+    { id: "fullcure",   name: "萬能解藥",   price: 8,  cat: "heal",  desc: "解除灼傷、麻痺、中毒、睡眠。" },
+    { id: "cutcard",    name: "刪去卡",     price: 12,  cat: "quiz",  desc: "答題時刪去 2 個錯誤選項（每題限用一次）。" },
+    { id: "hintcard",   name: "解題提示卡", price: 10,  cat: "quiz",  desc: "答題時顯示關鍵提示（不直接講答案字母）。" },
+    { id: "vit_hp",     name: "體力增強劑", price: 20,  cat: "ev",    stat: "hp",  desc: "選一隻夥伴，HP 努力值 ＋20（受上限限制）。" },
+    { id: "vit_atk",    name: "攻擊增強劑", price: 20,  cat: "ev",    stat: "atk", desc: "選一隻夥伴，攻擊努力值 ＋20。" },
+    { id: "vit_def",    name: "防禦增強劑", price: 20,  cat: "ev",    stat: "def", desc: "選一隻夥伴，防禦努力值 ＋20。" },
+    { id: "vit_spd",    name: "速度增強劑", price: 20,  cat: "ev",    stat: "spd", desc: "選一隻夥伴，速度努力值 ＋20。" },
+    { id: "evo_stone",  name: "進化結晶",   price: 50, cat: "evo",   desc: "讓尚未滿階的精靈該科答對進度 ＋5（可能觸發進化）。" },
+    { id: "retrain",    name: "再訓練服務", price: 20,  cat: "service", desc: "選一隻夥伴：重置努力值並重抽性格（每次使用價格會上升）。" }
   ];
 
   var TACTICS = [
