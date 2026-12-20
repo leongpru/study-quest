@@ -464,6 +464,7 @@
     if (!state.settings) state.settings = { sound: true };
     window.SFX.setEnabled(state.settings.sound !== false);
     closeModal();
+    var hiddenGoneImp = discardHiddenSavedBattle();
     if (state.savedBattle && !state.savedBattle.over && state.savedBattle.enemy) {
       battle = state.savedBattle;
       if (!battle.waves) { battle.waves = [battle.enemy]; battle.waveIndex = 0; }
@@ -471,7 +472,7 @@
       if (!battle.eStages) battle.eStages = { atk: 0, def: 0, spd: 0 };
       renderBattle();
       resumeBattle();
-    } else renderHub();
+    } else renderHub(hiddenGoneImp ? HIDDEN_RELOAD_MSG : null);
     toast("已匯入存檔：訓練家 " + state.trainerName + " 的進度已接續！");
   }
   function confirmImport(obj) {
@@ -1075,6 +1076,7 @@
         if (b.getAttribute("data-act") === "continue") {
           state = load();
           window.SFX.setEnabled(state.settings.sound !== false);
+          var hiddenGone = discardHiddenSavedBattle();
           if (state.savedBattle && !state.savedBattle.over) {
             battle = state.savedBattle;
             if (!battle.waves) { battle.waves = [battle.enemy]; battle.waveIndex = 0; }
@@ -1083,7 +1085,7 @@
             renderBattle();
             resumeBattle();
           } else {
-            renderHub();
+            renderHub(hiddenGone ? HIDDEN_RELOAD_MSG : undefined);
           }
         } else if (b.getAttribute("data-act") === "import") {
           openSaveTransfer();
@@ -1483,6 +1485,73 @@
     var node = state.climbNode ? findClimbNode(state.climbNode) : null;
     return node ? node.row : 0;
   }
+
+  /* ======================= v3.7 隱藏稀有：打不過（逃跑／戰敗／中途關閉）後，下一次改出普通怪物 ======================= */
+  function battleHasHiddenRare(b) {
+    if (!b || b.boss) return false;
+    var list = [];
+    if (b.enemy) list.push(b.enemy);
+    (b.waves || []).forEach(function (e) { list.push(e); });
+    (b.enemies || []).forEach(function (e) { list.push(e); });
+    return list.some(function (e) { return e && (e._hiddenRare || isHiddenSpecies(e.sid)); });
+  }
+  function markHiddenSkip(b) {
+    if (!state || !battleHasHiddenRare(b)) return;
+    if (!state.hiddenSkip) state.hiddenSkip = { nodes: {}, grind: {} };
+    if (!state.hiddenSkip.nodes) state.hiddenSkip.nodes = {};
+    if (!state.hiddenSkip.grind) state.hiddenSkip.grind = {};
+    var act = String(state.climbAct || 1);
+    if (b.isGrind) state.hiddenSkip.grind[act + ":" + (b.grindRow || 0)] = true;
+    else if (b.climbNodeId) state.hiddenSkip.nodes[act + ":" + b.climbNodeId] = true;
+  }
+  /** 這次進入是否要保證普通怪物；若是，消耗掉這一次的保證 */
+  function takeHiddenSkip(kind, key) {
+    var hs = state && state.hiddenSkip;
+    if (!hs) return false;
+    var bag = kind === "grind" ? hs.grind : hs.nodes;
+    var k = String(state.climbAct || 1) + ":" + key;
+    if (bag && bag[k]) { delete bag[k]; return true; }
+    return false;
+  }
+  function normalSidFrom(pool, avoid) {
+    var list = (pool || []).filter(function (sid) { return !isHiddenSpecies(sid) && sid !== avoid; });
+    if (!list.length) list = (pool || []).filter(function (sid) { return !isHiddenSpecies(sid); });
+    return list.length ? list[randInt(list.length)] : null;
+  }
+  /** 重新載入／匯入時：未完成的隱藏稀有戰鬥視為「當刻打不過」，丟棄戰鬥並回到原本階梯 */
+  var HIDDEN_RELOAD_MSG = "上次遇到的隱藏稀有敵人已經離開了，回到原本的階梯。下次再來時會遇到普通怪物。";
+  function discardHiddenSavedBattle() {
+    var sb = state && state.savedBattle;
+    if (!sb || sb.over || !battleHasHiddenRare(sb)) return false;
+    markHiddenSkip(sb);
+    state.savedBattle = null;
+    state.party.concat(state.box || []).forEach(function (m) { m.hp = maxHp(m); m.status = null; m.sleepTurns = 0; });
+    battle = null;
+    save();
+    return true;
+  }
+
+  /** 保險：把戰鬥中任何隱藏稀有敵人換成普通怪物（含雙打第二隻、連續波次） */
+  function replaceHiddenEnemies(pool) {
+    if (!battle || battle.boss) return;
+    var all = [];
+    (battle.waves || []).forEach(function (e) { if (all.indexOf(e) < 0) all.push(e); });
+    (battle.enemies || []).forEach(function (e) { if (all.indexOf(e) < 0) all.push(e); });
+    if (battle.enemy && all.indexOf(battle.enemy) < 0) all.push(battle.enemy);
+    all.forEach(function (e) {
+      if (!e || !(e._hiddenRare || isHiddenSpecies(e.sid))) return;
+      var sid = normalSidFrom(pool, null);
+      if (!sid) return;
+      var fresh = makeEnemy(sid, Math.max(1, e.level - 3));
+      var keep = { _elite: e._elite, _burnElite: e._burnElite };
+      Object.keys(e).forEach(function (k) { delete e[k]; });
+      Object.keys(fresh).forEach(function (k) { e[k] = fresh[k]; });
+      if (keep._elite) e._elite = true;
+      if (keep._burnElite) e._burnElite = true;
+      state.dexSeen[sid] = true;
+    });
+  }
+
   function startGrindBattle(row) {
     if (state.party.every(function (m) { return m.hp <= 0; })) {
       renderHub();
@@ -1493,8 +1562,9 @@
     var diff = window.Climb.difficultyFor(state.climbAct, row, "monster");
     var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
     var sid = pool[randInt(pool.length)];
+    var noHiddenG = takeHiddenSkip("grind", row); // v3.7：上次在這層對隱藏稀有逃跑／戰敗
     var hChanceFarm = state.climbAct >= 3 ? 0.05 : (state.climbAct >= 2 ? 0.025 : 0);
-    if (Math.random() < hChanceFarm) {
+    if (!noHiddenG && Math.random() < hChanceFarm) {
       var hPoolF = window.Climb.hiddenEncounterPool(state.climbAct);
       if (hPoolF && hPoolF.length) sid = hPoolF[randInt(hPoolF.length)];
     }
@@ -1544,6 +1614,7 @@
       subjectProc: {}
     };
     finalizeDoubleBattle(diff, pool, false);
+    if (noHiddenG) replaceHiddenEnemies(pool);
     renderBattle();
     var intro;
     if (battle.double) {
@@ -1565,6 +1636,7 @@
     var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
     var waves = [];
     var count = diff.waves || 1;
+    var noHiddenN = !diff.boss && takeHiddenSkip("node", node.id); // v3.7：上次在這節點對隱藏稀有逃跑／戰敗
     var bossId = state.climbMap.bossId;
     for (var i = 0; i < count; i++) {
       var sid;
@@ -1583,7 +1655,7 @@
           if (state.climbAct >= 4) hChance = 0.10;
           if (node.type === "elite" || node.type === "burn_elite") hChance += 0.06;
           if (node.row >= 10) hChance += 0.03;
-          if (Math.random() < hChance) {
+          if (!noHiddenN && Math.random() < hChance) {
             var hPool = window.Climb.hiddenEncounterPool(state.climbAct);
             if (hPool && hPool.length) sid = hPool[randInt(hPool.length)];
           }
@@ -1650,6 +1722,7 @@
     };
     var poolForDouble = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
     finalizeDoubleBattle(diff, poolForDouble, node.type === "elite" || node.type === "burn_elite");
+    if (noHiddenN) replaceHiddenEnemies(poolForDouble);
     renderBattle();
     var label = window.Climb.NODE_TYPES[node.type].name;
     var intro;
@@ -3968,6 +4041,7 @@
   }
   function fleeBattle() {
     if (!battle || battle.over) return;
+    markHiddenSkip(battle);
     battle.over = true;
     battle.fled = true;
     window.SFX.play("lose");
@@ -3990,6 +4064,7 @@
   }
 
   function loseBattle() {
+    markHiddenSkip(battle);
     battle.over = true;
     window.SFX.play("lose");
     var ov = document.createElement("div");
