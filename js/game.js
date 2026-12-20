@@ -2749,6 +2749,7 @@
       '<button class="btn cmd-item" data-cmd="item" id="cmd-item"><span class="key">5</span>道具</button>' +
       '<button class="btn cmd-catch" data-cmd="capture" id="cmd-capture"' + (capOk ? "" : " disabled") + ' title="' + capTitle + '"><span class="key">6</span>捕捉</button>' +
       '<button class="btn cmd-switch" data-cmd="switch" id="cmd-switch"><span class="key">7</span>換夥伴</button>' +
+      '<button class="btn cmd-flee" data-cmd="flee" id="cmd-flee" title="逃跑：退回原本的階梯，不會推進進度（和戰敗一樣）"><span class="key">8</span>🏃 逃跑</button>' +
       "</div>";
     bindTargetPicker();
     $all("[data-cmd]").forEach(function (b) {
@@ -2756,6 +2757,7 @@
         var cmd = b.getAttribute("data-cmd");
         window.SFX.play("select");
         if (cmd === "switch") { openSwitch(false); return; }
+        if (cmd === "flee") { confirmFlee(); return; }
         if (cmd === "tactic") { openTactics(); return; }
         if (cmd === "item") { openBattleItems(); return; }
         if (cmd === "attack") { openAttackSkills(); return; }
@@ -2992,6 +2994,15 @@
     save();
   }
 
+  /* ======================= v3.7 婉轉提示＋第三幕起禁用提示 ======================= */
+  function hintsLockedForAct() {
+    return ((state && state.climbAct) || 1) >= 3;
+  }
+  function softHintFor(q) {
+    if (window.SoftHints && typeof window.SoftHints.forQuestion === "function") return window.SoftHints.forQuestion(q);
+    return "先看清楚題目在問什麼，找出關鍵字，再回想學過的相關概念。";
+  }
+
   function renderQuiz() {
     battle.phase = "quiz";
     var q = battle.question;
@@ -3003,6 +3014,7 @@
     var hintN = state.bag.hintcard || 0;
     var freeCut = hasRelic("cut_charm") && !battle.cutUsed && !battle._charmCutUsed;
     var autoHint = hasRelic("wise_quill");
+    var hintsOff = hintsLockedForAct(); // v3.7：第三幕起不能使用提示
     bb.innerHTML =
       '<div class="quiz-panel" id="quiz-panel">' +
       '<div class="pxbox quiz-q">' +
@@ -3013,7 +3025,9 @@
       '<div class="quiz-hint" id="quiz-hint">' + (battle.attempt === 2 ? "再試一次！這次答對的話，效果會減半。" : "選出正確答案（可按鍵盤 1–4）") + "</div>" +
       '<div class="quiz-helpers" id="quiz-helpers">' +
       '<button class="btn btn-small" id="use-cut"' + ((!freeCut && cutN <= 0) || battle.cutUsed || battle.wrongChoices.length >= 2 ? " disabled" : "") + '>' + (freeCut ? "✂ 刪去護符" : ("🪙 刪去卡（剩 " + cutN + "）")) + '</button>' +
-      '<button class="btn btn-small" id="use-hint"' + ((!autoHint && hintN <= 0) || battle.hintUsed ? " disabled" : "") + '>' + (autoHint ? "✒ 智慧羽筆" : ("💡 提示卡（剩 " + hintN + "）")) + '</button>' +
+      (hintsOff
+        ? '<button class="btn btn-small hint-locked" id="use-hint" disabled title="第三幕起不能使用提示">🚫 第三幕起不能使用提示</button>'
+        : '<button class="btn btn-small" id="use-hint"' + ((!autoHint && hintN <= 0) || battle.hintUsed ? " disabled" : "") + '>' + (autoHint ? "✒ 智慧羽筆" : ("💡 提示卡（剩 " + hintN + "）")) + '</button>') +
       "</div>" +
       '<div class="hint-box" id="hint-box" hidden></div>' +
       "</div>" +
@@ -3056,6 +3070,7 @@
       toast("刪去了 2 個錯誤選項！");
     };
     $("#use-hint").onclick = function () {
+      if (hintsLockedForAct()) return;
       if (battle.hintUsed) return;
       if (!(hasRelic("wise_quill")) && (state.bag.hintcard || 0) <= 0) return;
       if (!hasRelic("wise_quill")) state.bag.hintcard--;
@@ -3064,20 +3079,19 @@
       save();
       renderQuiz();
       var box = $("#hint-box");
-      // 不直接給字母：從解釋取關鍵提示
-      var hint = q.explanation.replace(/答案是[^。]*/g, "").slice(0, 60);
-      if (!hint) hint = "想想「" + SUBJECTS[q.subject].name + "」這一科的關鍵概念！";
+      // v3.7：婉轉提示（依題型給思考方向，不取用答案解析）
       box.hidden = false;
-      box.textContent = "提示：" + hint + (hint.length >= 60 ? "…" : "");
+      box.textContent = "提示：" + softHintFor(q);
     };
     function showHintBox() {
       var box2 = $("#hint-box");
       if (!box2) return;
-      var hint2 = q.explanation.replace(/答案是[^。]*/g, "").slice(0, 60);
       box2.hidden = false;
-      box2.textContent = "提示：" + (hint2 || ("想想「" + SUBJECTS[q.subject].name + "」這一科的關鍵概念！"));
+      box2.textContent = "提示：" + softHintFor(q);
     }
-    if (battle.hintUsed) showHintBox();
+    if (hintsOff) {
+      // 第三幕／終幕：不顯示任何提示
+    } else if (battle.hintUsed) showHintBox();
     else if (hasRelic("wise_quill")) {
       battle.hintUsed = true;
       showHintBox();
@@ -3928,6 +3942,53 @@
     return '<div style="width:min(520px,100%)">' + rows + "</div>";
   }
 
+  /* ======================= v3.7 逃跑 ======================= */
+  var FLEE_MESSAGE = "你選擇逃跑，退回原本的階梯（未推進進度）。";
+  function confirmFlee() {
+    if (!battle || battle.over || $("#flee-overlay")) return;
+    var ov = document.createElement("div");
+    ov.className = "overlay-full flee-overlay";
+    ov.id = "flee-overlay";
+    ov.innerHTML = "<h2>要逃跑嗎？</h2>" +
+      '<div class="result-stats">逃跑後會回到營地，停在原本的階梯。<br>這場戰鬥不會推進進度，已經打倒的怪物所得會保留。</div>' +
+      '<div class="flee-actions">' +
+      '<button class="btn btn-primary" id="flee-yes">🏃 確定逃跑</button>' +
+      '<button class="btn" id="flee-cancel">繼續戰鬥</button>' +
+      "</div>";
+    screenEl.appendChild(ov);
+    $("#flee-cancel").onclick = function () {
+      window.SFX.play("cursor");
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+    };
+    $("#flee-yes").onclick = function () {
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+      fleeBattle();
+    };
+    $("#flee-cancel").focus();
+  }
+  function fleeBattle() {
+    if (!battle || battle.over) return;
+    battle.over = true;
+    battle.fled = true;
+    window.SFX.play("lose");
+    var ov = document.createElement("div");
+    ov.className = "overlay-full";
+    ov.id = "flee-result";
+    ov.innerHTML = "<h2>逃跑成功</h2>" +
+      '<div id="flee-sprite"></div>' +
+      '<div class="result-stats" id="flee-message">' + FLEE_MESSAGE + "<br>回到營地休息，準備好再挑戰吧！<br>答對 " + battle.stats.correct + " 題　本場金幣 🪙 +" + battle.goldEarned + "</div>" +
+      '<button class="btn btn-primary" id="flee-ok">回到營地</button>';
+    screenEl.appendChild(ov);
+    $("#flee-sprite").appendChild(spriteEl("trainer", 4));
+    // 與 loseBattle 的「回到營地」完全相同：全隊回復、清除戰鬥（savedBattle）、回到地圖原位置
+    $("#flee-ok").onclick = function () {
+      state.party.concat(state.box).forEach(function (m) { m.hp = maxHp(m); m.status = null; m.sleepTurns = 0; });
+      battle = null;
+      renderHub("🏃 " + FLEE_MESSAGE + "大家休息好了，HP 全部回復！");
+    };
+    save();
+  }
+
   function loseBattle() {
     battle.over = true;
     window.SFX.play("lose");
@@ -4230,8 +4291,12 @@
         if (ob && !ob.disabled) ob.click();
         return;
       }
-      if (battle.phase === "command" && /^[1-7]$/.test(k)) {
-        var map = { 1: "cmd-attack", 2: "cmd-defend", 3: "cmd-heal", 4: "cmd-tactic", 5: "cmd-item", 6: "cmd-capture", 7: "cmd-switch" };
+      if ($("#flee-overlay")) {
+        if (k === "Escape") { ev.preventDefault(); var fc = $("#flee-cancel"); if (fc) fc.click(); }
+        return;
+      }
+      if (battle.phase === "command" && /^[1-8]$/.test(k)) {
+        var map = { 1: "cmd-attack", 2: "cmd-defend", 3: "cmd-heal", 4: "cmd-tactic", 5: "cmd-item", 6: "cmd-capture", 7: "cmd-switch", 8: "cmd-flee" };
         var cb = $("#" + map[k]);
         if (cb && !cb.disabled) cb.click();
         return;
