@@ -1256,7 +1256,7 @@
       d.insertAdjacentHTML("beforeend", "<span>" + esc(SPECIES[m.sid].name) + "</span><span>" + m.hp + "/" + maxHp(m) + "</span>");
       cp.appendChild(d);
     });
-    if (state.box.length) cp.insertAdjacentHTML("beforeend", '<span style="font-size:13px">保管箱：' + state.box.length + " 隻</span>");
+    if (state.box.length) cp.insertAdjacentHTML("beforeend", '<span class="camp-box-count" style="font-size:13px">保管箱：' + state.box.length + " 隻</span>");
     var camp = $(".camp");
     if (camp && !$("#five-subject-box")) {
       var wrap = document.createElement("div");
@@ -2038,20 +2038,51 @@
     });
   }
 
+  /* ======================= v3.8 保管箱精靈換金幣 =======================
+   * 只可以換「保管箱」入面嘅精靈；隊伍中的精靈要先放進保管箱。
+   * 金額：1 ＋（進化階段－1）＋（Lv10 以上＋1）＋（★隱藏稀有＋1），上限 4。
+   * 精靈球 5 金幣，所以任何精靈換到的金幣都一定少過一顆最便宜的球，
+   * 亦唔多過打贏一場普通戰鬥（捕捉本身已會得到戰鬥金幣）。
+   */
+  var BOX_SELL_MAX = 4;
+  function isHiddenSpecies(sp) { return !!(sp && (sp.hidden || sp.rarity === "hidden" || sp.line === "hidden")); }
+  function boxSellGold(m) {
+    var sp = SPECIES[m && m.sid];
+    if (!sp) return 1;
+    var stage = Math.max(1, sp.stage || 1);
+    var g = 1 + (stage - 1);
+    if ((m.level || 1) >= 10) g += 1;
+    if (isHiddenSpecies(sp)) g += 1;
+    return Math.max(1, Math.min(BOX_SELL_MAX, g));
+  }
+  function boxSellBreakdown(m) {
+    var sp = SPECIES[m.sid];
+    var stage = Math.max(1, sp.stage || 1);
+    var parts = ["基本 1"];
+    if (stage > 1) parts.push("第 " + stage + " 階段 ＋" + (stage - 1));
+    if ((m.level || 1) >= 10) parts.push("Lv10 以上 ＋1");
+    if (isHiddenSpecies(sp)) parts.push("★隱藏稀有 ＋1");
+    var raw = 1 + (stage - 1) + ((m.level || 1) >= 10 ? 1 : 0) + (isHiddenSpecies(sp) ? 1 : 0);
+    return parts.join("、") + (raw > BOX_SELL_MAX ? "（最多 " + BOX_SELL_MAX + "）" : "");
+  }
+
   var partySelected = null;
   function openParty() {
     var body = '<div class="section-label">隊伍（' + state.party.length + "／" + CFG.PARTY_MAX + "）　點選一隻夥伴，再選擇要做的事</div>" +
       '<div class="mon-list" id="party-list"></div>' +
       '<div class="row-actions" id="party-actions"></div>' +
-      '<div class="section-label">保管箱（精靈牧場）：' + state.box.length + " 隻</div>" +
-      '<div class="mon-list" id="box-list"></div>';
+      '<div class="section-label" id="box-label">保管箱（精靈牧場）：' + state.box.length + " 隻</div>" +
+      '<div class="box-sell-note" id="box-sell-note">💰 保管箱裡的精靈可以換成少量金幣（1～' + BOX_SELL_MAX + ' 金幣）。隊伍中的精靈要先「放進保管箱」才可以換。</div>' +
+      '<div class="mon-list box-list" id="box-list"></div>';
     var bd = modal("隊伍／保管箱", body, "", function () { renderPartyLists(bd); });
   }
   function renderPartyLists(bd) {
+    bd = bd || $("#modal"); // openParty 的 onMount 執行時 bd 變數仲未賦值，改用當前彈窗
     function build(list, where, container) {
       container.innerHTML = list.length ? "" : '<p style="font-size:14px">（沒有精靈）</p>';
       list.forEach(function (m, i) {
         var b = document.createElement("button");
+        var host = container;
         b.className = "mon-card" + (partySelected && partySelected.where === where && partySelected.index === i ? " active" : "") + (m.hp <= 0 ? " fainted-card" : "");
         b.innerHTML = monCardHtml(m, where === "party" && i === 0 ? '<div class="m-sub">★ 目前排第一位（戰鬥先發）</div>' : "");
         b.onclick = function () {
@@ -2059,12 +2090,34 @@
           window.SFX.play("cursor");
           renderPartyLists(bd);
         };
-        container.appendChild(b);
+        if (where === "box") {
+          // v3.8：每隻保管箱精靈旁邊有自己的「換金幣」按鈕（按鈕不能放在卡片 button 裡面）
+          host = document.createElement("div");
+          host.className = "box-slot";
+          host.appendChild(b);
+          var sb = document.createElement("button");
+          var g = boxSellGold(m);
+          sb.type = "button";
+          sb.className = "btn btn-small box-sell-btn";
+          sb.setAttribute("data-sell-index", String(i));
+          sb.setAttribute("aria-label", "把 " + SPECIES[m.sid].name + " Lv" + m.level + " 換成 " + g + " 金幣");
+          sb.textContent = "💰 換 " + g + " 金";
+          sb.onclick = function (ev) {
+            ev.stopPropagation();
+            window.SFX.play("cursor");
+            openBoxSellConfirm(bd, m);
+          };
+          host.appendChild(sb);
+        }
+        if (host !== container) container.appendChild(host);
+        else container.appendChild(b);
       });
       fillSprites(container);
     }
     build(state.party, "party", $("#party-list", bd));
     build(state.box, "box", $("#box-list", bd));
+    var bl = $("#box-label", bd);
+    if (bl) bl.textContent = "保管箱（精靈牧場）：" + state.box.length + " 隻";
     var act = $("#party-actions", bd);
     act.innerHTML = "";
     if (partySelected) {
@@ -2102,6 +2155,74 @@
       return b;
     }
   }
+  function syncCampBoxCount() {
+    var cp = $("#camp-party");
+    if (!cp) return;
+    var old = cp.querySelector(".camp-box-count");
+    if (old) old.remove();
+    if (state.box.length) cp.insertAdjacentHTML("beforeend", '<span class="camp-box-count" style="font-size:13px">保管箱：' + state.box.length + " 隻</span>");
+  }
+  function closeBoxSellConfirm(bd) {
+    var ov = bd && bd.querySelector(".box-sell-overlay");
+    if (ov) ov.remove();
+  }
+  function openBoxSellConfirm(bd, m) {
+    bd = bd || $("#modal");
+if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
+    closeBoxSellConfirm(bd);
+    var sp = SPECIES[m.sid];
+    var g = boxSellGold(m);
+    var hidden = isHiddenSpecies(sp);
+    var stage = Math.max(1, sp.stage || 1);
+    var warns = [];
+    if (hidden) warns.push("★ 這是隱藏稀有精靈，很難再遇到！");
+    if (stage >= 4) warns.push("⚠ 這是第 " + stage + " 階段的高階精靈，辛苦養成的！");
+    if ((m.level || 1) >= 15) warns.push("⚠ 這隻已經 Lv" + m.level + "，等級很高！");
+    var ov = document.createElement("div");
+    ov.className = "box-sell-overlay";
+    ov.id = "box-sell-confirm";
+    ov.innerHTML = '<div class="box-sell-dialog pxbox" role="dialog" aria-modal="true" aria-labelledby="box-sell-title">' +
+      '<h3 id="box-sell-title">確定要換金幣嗎？</h3>' +
+      '<div class="box-sell-mon"><div class="m-sprite" data-sprite-name="' + sp.sprite + '"></div>' +
+      '<div><div class="m-name">' + esc(sp.name) + (hidden ? " ★" : "") + ' <span style="font-family:var(--font-pixel);font-weight:400">Lv' + m.level + "</span></div>" +
+      '<div class="m-sub">第 ' + stage + " 階段・保管箱</div></div></div>" +
+      '<p class="box-sell-gain">換成 <b>🪙 ' + g + " 金幣</b>（" + esc(boxSellBreakdown(m)) + "）</p>" +
+      '<p class="box-sell-after">換了之後，你會有 🪙 ' + (state.gold + g) + " 金幣。</p>" +
+      (warns.length ? '<div class="box-sell-warn">' + warns.map(esc).join("<br>") + "</div>" : "") +
+      '<p class="box-sell-final">換掉後這隻精靈會離開保管箱，<b>不能復原</b>。</p>' +
+      '<div class="box-sell-actions"><button class="btn" id="box-sell-no">取消</button>' +
+      '<button class="btn btn-danger" id="box-sell-yes">確定換 ' + g + " 金</button></div></div>";
+    bd.appendChild(ov);
+    fillSprites(ov);
+    $("#box-sell-no", ov).onclick = function () {
+      window.SFX.play("cursor");
+      closeBoxSellConfirm(bd);
+    };
+    ov.onclick = function (ev) { if (ev.target === ov) { window.SFX.play("cursor"); closeBoxSellConfirm(bd); } };
+    $("#box-sell-yes", ov).onclick = function () {
+      var idx = state.box.indexOf(m);
+      closeBoxSellConfirm(bd);
+      if (idx < 0) return; // 已經不在保管箱（例如重複點擊）
+      var gain = boxSellGold(m);
+      state.box.splice(idx, 1);
+      state.gold += gain;
+      if (partySelected && partySelected.where === "box") {
+        if (partySelected.index === idx) partySelected = null;
+        else if (partySelected.index > idx) partySelected.index -= 1;
+      }
+      save();
+      window.SFX.play("select");
+      var body = $(".modal-body", bd);
+      var top = body ? body.scrollTop : 0;
+      renderPartyLists(bd);
+      if (body) body.scrollTop = top;
+      updateGoldChip();
+      syncCampBoxCount();
+      toast("💰 " + sp.name + " 換成了 " + gain + " 金幣！（持有 " + state.gold + "）");
+    };
+    setTimeout(function () { var no = $("#box-sell-no", ov); if (no) no.focus(); }, 0);
+  }
+
   function refreshHubParty() {
     if (view === "hub") { renderHub.keepSelection = true; var sel = partySelected; renderHub(); openParty(); partySelected = sel; if (partySelected) renderPartyLists($("#modal")); }
   }
@@ -4351,7 +4472,10 @@
   document.addEventListener("keydown", function (ev) {
     var k = ev.key;
     if ($("#modal")) {
-      if (k === "Escape") closeModal();
+      if (k === "Escape") {
+        var sellOv = $("#box-sell-confirm");
+        if (sellOv) sellOv.remove(); else closeModal();
+      }
       return;
     }
     if ($("#evo-overlay")) {
