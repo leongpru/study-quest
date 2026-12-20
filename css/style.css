@@ -894,3 +894,10 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .dex-cell.dex-hidden { border-color: #8a40c0; box-shadow: inset 0 0 0 2px #e0c0ff; }
 .dex-cell.dex-hidden.unknown { background: #b8a0c8; }
 .hud-hidden .hud-name { color: #7a20b0; text-shadow: 0 0 4px #e0b0ff; }
+
+/* v3.7 逃跑 */
+.cmd-grid.v2 .cmd-flee { background: #d9d3c2; box-shadow: inset 0 -4px 0 #9a927c, inset 0 3px 0 #f4f0e4, 2px 2px 0 rgba(0,0,0,0.35); font-size: 18px; }
+.flee-actions { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; }
+.flee-overlay { background: rgba(20, 18, 36, 0.94); }
+/* v3.7 第三幕起禁用提示 */
+.quiz-helpers .hint-locked:disabled { font-size: 13px; }
