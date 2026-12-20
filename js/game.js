@@ -296,6 +296,266 @@
     return s;
   }
 
+  /* ======================= v3.5 存檔轉移（存檔碼／存檔檔） =======================
+   * 純前端、免伺服器：把整個存檔 JSON 壓縮（瀏覽器內建 CompressionStream；沒有就用內建簡易壓縮）
+   * 再轉成 Base64 文字，加上格式標記與檢查碼，方便複製到另一部裝置貼上匯入。
+   */
+  var SAVE_CODE_TAG = "SQ35";
+  var SAVE_FILE_TAG = "xueshi-jingling-dungeon-save";
+
+  function fnv1a(bytes) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < bytes.length; i++) { h ^= bytes[i]; h = Math.imul(h, 0x01000193) >>> 0; }
+    return ("0000000" + h.toString(16)).slice(-8);
+  }
+  function bytesToB64(bytes) {
+    var bin = "";
+    for (var i = 0; i < bytes.length; i += 0x2000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x2000));
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function b64ToBytes(str) {
+    var s = str.replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  /* 內建簡易壓縮（LZW，以 UTF-8 位元組為單位）：不依賴外部函式庫，瀏覽器沒有 CompressionStream 時使用 */
+  function lzCompress(bytes) {
+    if (!bytes.length) return new Uint8Array(0);
+    var out = [], table = new Map(), dictSize = 256;
+    var w = bytes[0];
+    for (var i = 1; i < bytes.length; i++) {
+      var c = bytes[i], key = w * 256 + c;
+      if (table.has(key)) { w = table.get(key); continue; }
+      out.push(w);
+      if (dictSize < 65535) table.set(key, dictSize++);
+      w = c;
+    }
+    out.push(w);
+    var res = new Uint8Array(out.length * 2);
+    for (var j = 0; j < out.length; j++) { res[j * 2] = out[j] >> 8; res[j * 2 + 1] = out[j] & 255; }
+    return res;
+  }
+  function lzDecompress(bytes) {
+    if (!bytes.length || bytes.length % 2) throw new Error("bad lz");
+    var codes = [];
+    for (var i = 0; i < bytes.length; i += 2) codes.push((bytes[i] << 8) | bytes[i + 1]);
+    var dict = [], dictSize = 256;
+    if (codes[0] > 255) throw new Error("bad lz");
+    var w = [codes[0]];
+    var parts = [w];
+    var total = 1;
+    for (var k = 1; k < codes.length; k++) {
+      var code = codes[k], entry;
+      if (code < 256) entry = [code];
+      else if (dict[code]) entry = dict[code];
+      else if (code === dictSize) entry = w.concat([w[0]]);
+      else throw new Error("bad lz");
+      parts.push(entry);
+      total += entry.length;
+      if (dictSize < 65535) dict[dictSize++] = w.concat([entry[0]]);
+      w = entry;
+    }
+    var out = new Uint8Array(total), pos = 0;
+    for (var q = 0; q < parts.length; q++) { var part = parts[q]; for (var z = 0; z < part.length; z++) out[pos++] = part[z]; }
+    return out;
+  }
+  function streamBytes(bytes, stream) {
+    return new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+  }
+  function currentSaveJson() {
+    if (state) save();
+    var raw = null;
+    try { raw = localStorage.getItem(CFG.SAVE_KEY); } catch (e) {}
+    if (!raw && state) raw = JSON.stringify(state);
+    return raw;
+  }
+  /** 產生存檔碼：SQ35-<Z|L|P>-<檢查碼>-<內容> */
+  function makeSaveCode() {
+    var json = currentSaveJson();
+    if (!json) return Promise.reject(new Error("no save"));
+    var rawBytes = new TextEncoder().encode(json);
+    var sum = fnv1a(rawBytes);
+    var lz = function () { return { m: "L", bytes: lzCompress(rawBytes) }; };
+    var p = typeof CompressionStream === "function"
+      ? streamBytes(rawBytes, new CompressionStream("deflate-raw")).then(function (b) { return { m: "Z", bytes: b }; }, lz)
+      : Promise.resolve().then(lz);
+    return p.then(function (r) {
+      if (r.bytes.length >= rawBytes.length) r = { m: "P", bytes: rawBytes };
+      return SAVE_CODE_TAG + "-" + r.m + "-" + sum + "-" + bytesToB64(r.bytes);
+    });
+  }
+  function saveError(msg) { var e = new Error(msg); e.userMessage = msg; return e; }
+  var MSG_DAMAGED = "存檔碼已損壞或不完整（可能沒有複製完整）。目前的進度沒有改變。";
+  function validateImportedSave(o) {
+    var bad = function () { throw saveError("這不是「學識精靈地下城」的有效存檔。目前的進度沒有改變。"); };
+    if (!o || typeof o !== "object" || Array.isArray(o)) bad();
+    if (!Array.isArray(o.party) || !o.party.length) bad();
+    if (typeof o.trainerName !== "string") bad();
+    if (typeof o.version !== "number" || o.version < 1 || o.version > (CFG.SAVE_VERSION || 3)) bad();
+    for (var i = 0; i < o.party.length; i++) {
+      var m = o.party[i];
+      if (!m || typeof m.sid !== "string" || !SPECIES[m.sid]) bad();
+    }
+    if (o.box != null && !Array.isArray(o.box)) bad();
+    if (o.bag != null && (typeof o.bag !== "object" || Array.isArray(o.bag))) bad();
+    return o;
+  }
+  /** 解析存檔碼或存檔檔內容：成功 resolve 存檔物件，失敗 reject（帶中文 userMessage） */
+  function parseSaveInput(text) {
+    return Promise.resolve().then(function () {
+      var src = String(text || "");
+      var t = src.replace(/[\s\u200b\uFEFF]+/g, "");
+      if (!t) throw saveError("沒有輸入任何內容。目前的進度沒有改變。");
+      if (t.charAt(0) === "{") {
+        var obj;
+        try { obj = JSON.parse(src); } catch (e) { throw saveError("存檔檔內容損壞，無法讀取。目前的進度沒有改變。"); }
+        if (obj && obj.tag === SAVE_FILE_TAG && obj.save) obj = obj.save;
+        return validateImportedSave(obj);
+      }
+      t = t.replace(/[\uFF01-\uFF5E]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); });
+      var mm = /^SQ35-([ZLP])-([0-9a-fA-F]{8})-([A-Za-z0-9\-_]+)$/.exec(t);
+      if (!mm) {
+        if (/^SQ35/i.test(t)) throw saveError(MSG_DAMAGED);
+        throw saveError("這不是「學識精靈地下城」的存檔碼。請確認貼上的是本遊戲匯出的存檔碼。目前的進度沒有改變。");
+      }
+      var method = mm[1], sum = mm[2].toLowerCase(), payload;
+      try { payload = b64ToBytes(mm[3]); } catch (e) { throw saveError(MSG_DAMAGED); }
+      var bytesP;
+      if (method === "Z") {
+        if (typeof DecompressionStream !== "function") throw saveError("這部裝置的瀏覽器太舊，無法解開這個存檔碼。請改用存檔檔，或更新瀏覽器。");
+        bytesP = streamBytes(payload, new DecompressionStream("deflate-raw")).then(function (b) { return b; }, function () { throw saveError(MSG_DAMAGED); });
+      } else if (method === "L") {
+        bytesP = Promise.resolve().then(function () { return lzDecompress(payload); }, function () { throw saveError(MSG_DAMAGED); });
+      } else bytesP = Promise.resolve(payload);
+      return bytesP.then(function (bytes) {
+        if (fnv1a(bytes) !== sum) throw saveError("存檔碼已損壞或不完整（檢查碼不符）。目前的進度沒有改變。");
+        var obj;
+        try { obj = JSON.parse(new TextDecoder().decode(bytes)); } catch (e) { throw saveError(MSG_DAMAGED); }
+        return validateImportedSave(obj);
+      });
+    });
+  }
+  function applyImportedSave(obj) {
+    var migrated = migrateState(deepClone(obj));
+    if (!migrated || !migrated.party || !migrated.party.length) throw saveError("存檔內容無法使用。目前的進度沒有改變。");
+    var json = JSON.stringify(migrated);
+    try { localStorage.setItem(CFG.SAVE_KEY, json); } catch (e) { throw saveError("無法寫入這部裝置的存檔空間。目前的進度沒有改變。"); }
+    state = migrated;
+    battle = null;
+    if (!state.settings) state.settings = { sound: true };
+    window.SFX.setEnabled(state.settings.sound !== false);
+    closeModal();
+    if (state.savedBattle && !state.savedBattle.over && state.savedBattle.enemy) {
+      battle = state.savedBattle;
+      if (!battle.waves) { battle.waves = [battle.enemy]; battle.waveIndex = 0; }
+      if (!battle.pStages) battle.pStages = { atk: 0, def: 0, spd: 0 };
+      if (!battle.eStages) battle.eStages = { atk: 0, def: 0, spd: 0 };
+      renderBattle();
+      resumeBattle();
+    } else renderHub();
+    toast("已匯入存檔：訓練家 " + state.trainerName + " 的進度已接續！");
+  }
+  function confirmImport(obj) {
+    var existing = null;
+    try { existing = localStorage.getItem(CFG.SAVE_KEY); } catch (e) {}
+    var summary = "訓練家「" + esc(obj.trainerName) + "」・隊伍 " + obj.party.length + " 隻・金幣 " + (typeof obj.gold === "number" ? obj.gold : 0) +
+      "・第 " + (obj.climbAct || 1) + " 幕";
+    if (!existing && !state) {
+      try { applyImportedSave(obj); } catch (e) { toast(e.userMessage || "匯入失敗，目前的進度沒有改變。"); }
+      return;
+    }
+    var bd = modal("匯入存檔？",
+      "<p>找到存檔：" + summary + "</p><p><b>匯入後會覆蓋這部裝置目前的進度</b>，確定要匯入嗎？</p>",
+      '<button class="btn" id="import-no">取消</button><button class="btn btn-danger" id="import-yes">確定匯入</button>');
+    $("#import-no", bd).onclick = function () { closeModal(); openSaveTransfer(); };
+    $("#import-yes", bd).onclick = function () {
+      try { applyImportedSave(obj); } catch (e) { closeModal(); toast(e.userMessage || "匯入失敗，目前的進度沒有改變。"); }
+    };
+  }
+  function downloadSaveFile() {
+    var json = currentSaveJson();
+    if (!json) { toast("目前沒有存檔可以下載"); return; }
+    var wrapped = '{"tag":"' + SAVE_FILE_TAG + '","exportedAt":"' + new Date().toISOString() + '","save":' + json + "}";
+    try {
+      var blob = new Blob([wrapped], { type: "application/json" });
+      var a = document.createElement("a");
+      var d = new Date();
+      var stamp = d.getFullYear() + ("0" + (d.getMonth() + 1)).slice(-2) + ("0" + d.getDate()).slice(-2);
+      a.href = URL.createObjectURL(blob);
+      a.download = "xueshi-save-" + stamp + ".json";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+      toast("已下載存檔檔");
+    } catch (e) { toast("這部裝置無法下載檔案，請改用存檔碼"); }
+  }
+  function openSaveTransfer() {
+    var hasNow = !!state;
+    if (!hasNow) { try { hasNow = !!localStorage.getItem(CFG.SAVE_KEY); } catch (e) {} }
+    if (hasNow && !state) state = load();
+    var body =
+      '<div class="save-transfer">' +
+      '<div class="st-sec"><b>① 匯出：把進度帶到另一部裝置</b>' +
+      '<p class="st-note">按「複製存檔碼」，到另一部裝置打開遊戲，按「存檔轉移」→ 貼上 → 「讀取存檔碼」。</p>' +
+      '<textarea class="st-code" id="st-export-code" readonly rows="3" placeholder="產生中…"></textarea>' +
+      '<div class="st-btns"><button class="btn btn-primary btn-small" id="st-copy"' + (hasNow ? "" : " disabled") + '>複製存檔碼</button>' +
+      '<button class="btn btn-small" id="st-select"' + (hasNow ? "" : " disabled") + '>全選存檔碼</button>' +
+      '<button class="btn btn-small" id="st-download"' + (hasNow ? "" : " disabled") + '>下載存檔檔</button></div>' +
+      '<div class="st-info" id="st-export-info"></div></div>' +
+      '<div class="st-sec"><b>② 匯入：接續另一部裝置的進度</b>' +
+      '<p class="st-note">把存檔碼貼在下面，或選擇存檔檔。匯入前會先請你確認；錯誤的存檔碼不會影響目前進度。</p>' +
+      '<textarea class="st-code" id="st-import-code" rows="3" placeholder="在這裡貼上存檔碼（SQ35-…）" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>' +
+      '<div class="st-info st-error" id="st-import-msg" role="alert"></div>' +
+      '<div class="st-btns"><button class="btn btn-primary btn-small" id="st-import">讀取存檔碼</button>' +
+      '<label class="btn btn-small st-file-label" for="st-file">選擇存檔檔</label>' +
+      '<input type="file" id="st-file" accept=".json,application/json,text/plain" hidden></div>' +
+      "</div>" +
+      "</div>";
+    var bd = modal("💾 存檔轉移（換裝置接續進度）", body, "", function (root) {
+      var out = $("#st-export-code", root);
+      if (hasNow) {
+        makeSaveCode().then(function (code) {
+          out.value = code;
+          $("#st-export-info", root).textContent = "存檔碼長度：" + code.length + " 個字元";
+        }, function () { out.placeholder = "無法產生存檔碼，請改用下載存檔檔"; });
+      } else out.placeholder = "目前沒有存檔";
+      function selectOut() { out.focus(); out.select(); try { out.setSelectionRange(0, out.value.length); } catch (e) {} }
+      $("#st-select", root).onclick = selectOut;
+      $("#st-copy", root).onclick = function () {
+        selectOut();
+        var done = function () { toast("已複製存檔碼！"); };
+        var fallback = function () {
+          var okCopy = false;
+          try { okCopy = document.execCommand("copy"); } catch (e) {}
+          if (okCopy) done(); else toast("請長按已選取的存檔碼，選擇「拷貝」");
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(out.value).then(done, fallback);
+        else fallback();
+      };
+      $("#st-download", root).onclick = downloadSaveFile;
+      var msg = $("#st-import-msg", root);
+      function handleText(text) {
+        msg.textContent = "";
+        parseSaveInput(text).then(function (obj) { confirmImport(obj); }, function (e) {
+          msg.textContent = (e && e.userMessage) || "存檔碼無法讀取。目前的進度沒有改變。";
+        });
+      }
+      $("#st-import", root).onclick = function () { handleText($("#st-import-code", root).value); };
+      $("#st-file", root).onchange = function (ev) {
+        var f = ev.target.files && ev.target.files[0];
+        if (!f) return;
+        var reader = new FileReader();
+        reader.onload = function () { handleText(String(reader.result || "")); };
+        reader.onerror = function () { msg.textContent = "無法讀取這個檔案。目前的進度沒有改變。"; };
+        reader.readAsText(f);
+      };
+    });
+    return bd;
+  }
+
   function save() {
     if (!state) return;
     try {
@@ -764,6 +1024,7 @@
       '<div class="title-cast" id="title-cast"></div>' +
       '<div class="title-menu" id="title-menu"></div>' +
       '<p class="title-foot">方向鍵／數字鍵選擇　Enter 確定　進度會自動存檔</p>' +
+      '<div class="title-credit">by 房靖軒 的舅舅</div>' +
       "</section>";
     var cast = $("#title-cast");
     ["m3", "c3", "trainer", "e3", "s3", "o3"].forEach(function (n) {
@@ -773,9 +1034,11 @@
     if (saved) {
       menu.innerHTML =
         '<button class="btn btn-primary" data-act="continue" id="btn-continue">繼續冒險</button>' +
-        '<button class="btn" data-act="new" id="btn-new">新的冒險</button>';
+        '<button class="btn" data-act="new" id="btn-new">新的冒險</button>' +
+        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>';
     } else {
-      menu.innerHTML = '<button class="btn btn-primary" data-act="new" id="btn-new">開始冒險</button>';
+      menu.innerHTML = '<button class="btn btn-primary" data-act="new" id="btn-new">開始冒險</button>' +
+        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>';
     }
     $all("button", menu).forEach(function (b) {
       b.onclick = function () {
@@ -794,6 +1057,8 @@
           } else {
             renderHub();
           }
+        } else if (b.getAttribute("data-act") === "import") {
+          openSaveTransfer();
         } else if (saved) {
           confirmModal("開始新的冒險？", "目前的存檔（" + esc(saved.trainerName) + "）會被清除，確定嗎？", function () {
             try { localStorage.removeItem(CFG.SAVE_KEY); } catch (e) {}
@@ -924,7 +1189,9 @@
       ((state.actsCleared || []).indexOf(state.climbAct) >= 0 && state.climbAct < 3 ? '<button class="btn btn-primary btn-small" id="btn-next-act">下一幕</button>' : "") +
       ((state.actsCleared || []).indexOf(3) >= 0 && state.climbAct === 3 && !finaleUnlockedFor(state) ? '<span class="hint-inline">終幕尚未解鎖</span>' : "") +
       "</div></div>" +
-      '<div class="climb-map-wrap" id="climb-map-wrap"><div class="climb-map" id="climb-map"></div></div>' +
+      '<div class="climb-map-wrap" id="climb-map-wrap">' +
+      ((state.climbAct === 3 || state.climbAct === 4) ? '<div class="preboss-map-note" id="preboss-map-note">⚠ 第 ' + (window.Climb.ROWS - 5) + "～" + (window.Climb.ROWS - 1) + " 列＝" + PREBOSS_LABEL + "</div>" : "") +
+      '<div class="climb-map" id="climb-map"></div></div>' +
       '<div class="climb-legend">' +
       Object.keys(window.Climb.NODE_TYPES).map(function (k) {
         var t = window.Climb.NODE_TYPES[k];
@@ -945,6 +1212,7 @@
       '<button class="btn" id="btn-mastery">五科進度</button>' +
       '<button class="btn" id="btn-sound">音效：' + (state.settings.sound !== false ? "開" : "關") + "</button>" +
       '<button class="btn btn-danger" id="btn-reset">重新開始</button>' +
+      '<button class="btn btn-save" id="btn-save-transfer" title="匯出／匯入存檔碼，換裝置接續進度">💾 存檔轉移</button>' +
       "</div></div></div></section>";
     screenEl.innerHTML = html;
     mountSprite($("#hub-trainer"), "trainer", 1);
@@ -1015,6 +1283,7 @@
         state = null; battle = null; renderTitle();
       });
     };
+    if ($("#btn-save-transfer")) $("#btn-save-transfer").onclick = function () { window.SFX.play("select"); openSaveTransfer(); };
     $("#hub-title").onclick = function () { save(); renderTitle(); };
     if (message) toast(message);
   }
@@ -1077,6 +1346,11 @@
           btn.innerHTML += '<span class="cn-boss">' + esc(map.bossName) + "</span>";
         }
         if (n.type === "burn_elite") btn.innerHTML += '<span class="cn-risk">危</span>';
+        if (n.type !== "boss" && isPreBossRow(state.climbAct, n.row)) {
+          btn.classList.add("preboss");
+          btn.innerHTML += '<span class="cn-preboss" title="' + PREBOSS_LABEL + '">⚠</span>';
+          btn.title += "・" + PREBOSS_LABEL;
+        }
         btn.disabled = !available && !visited;
         if (available) {
           btn.onclick = function () {
@@ -2184,6 +2458,7 @@
       '<canvas class="bg" id="battle-bg"></canvas>' +
       '<div class="floor-banner">第 ' + battle.floor + " 層・" + f.name + "　" + D.TIER_NAMES[battle.tier] + "題　🪙 " + state.gold +
       (battle.double ? "　⚔️雙打" : "") + "</div>" +
+      (isPreBossBattle() ? '<div class="preboss-banner" id="preboss-banner">⚠ ' + PREBOSS_LABEL + "</div>" : "") +
       waveLabel + fieldInner +
       '<div class="fx-layer" id="fx-layer"><canvas id="fx"></canvas></div>' +
       "</div>" +
@@ -2660,6 +2935,7 @@
       '<div class="quiz-meta"><span class="tag" style="background:#2f3a5c;color:#ffd84a">行動：' + esc(actLabel) + "</span>" +
       subjectTag(q.subject) + '<span class="tag tier-' + q.tier + '">' + D.TIER_NAMES[q.tier] + "</span>" + (q.grade ? '<span class="tag grade-tag">小' + ["", "一", "二", "三", "四", "五", "六"][q.grade] + "</span>" : "") + "</div>" +
       '<div class="quiz-text" id="quiz-text">' + esc(q.question) + "</div>" +
+      (isPreBossBattle() ? '<div class="preboss-label" id="preboss-label">⚠ ' + PREBOSS_LABEL + "</div>" : "") +
       '<div class="quiz-hint" id="quiz-hint">' + (battle.attempt === 2 ? "再試一次！這次答對的話，效果會減半。" : "選出正確答案（可按鍵盤 1–4）") + "</div>" +
       '<div class="quiz-helpers" id="quiz-helpers">' +
       '<button class="btn btn-small" id="use-cut"' + ((!freeCut && cutN <= 0) || battle.cutUsed || battle.wrongChoices.length >= 2 ? " disabled" : "") + '>' + (freeCut ? "✂ 刪去護符" : ("🪙 刪去卡（剩 " + cutN + "）")) + '</button>' +
@@ -2734,6 +3010,44 @@
     }
   }
 
+  /* ======================= v3.5 魔王前哨：第三幕／終幕頭目前 5 列答錯受額外傷害 ======================= */
+  var PREBOSS_LABEL = "魔王前哨：答錯會受到額外傷害";
+  var PREBOSS_DAMAGE_RATIO = 0.15;
+  function isPreBossRow(act, row) {
+    var rows = (window.Climb && window.Climb.ROWS) || 15;
+    return (act === 3 || act === 4) && row >= rows - 6 && row <= rows - 2; // 頭目在最後一列（索引 rows-1）
+  }
+  function battleRowIndex() {
+    if (!battle) return -1;
+    if (battle.isGrind) return battle.grindRow == null ? -1 : battle.grindRow;
+    if (battle.climbNodeId) {
+      var n = findClimbNode(battle.climbNodeId);
+      return n ? (n.row || 0) : -1;
+    }
+    return -1;
+  }
+  function isPreBossBattle() {
+    if (!battle || !state) return false;
+    if (battle.boss || battle.climbType === "boss") return false;
+    return isPreBossRow(state.climbAct || 1, battleRowIndex());
+  }
+  /** 答錯時的額外傷害：出戰精靈最大 HP 的 15%（至少 1）。回傳 {dmg, fainted} 或 null */
+  function applyPreBossPenalty() {
+    if (!isPreBossBattle()) return null;
+    var m = activeMon();
+    if (!m || m.hp <= 0) return null;
+    var dmg = Math.max(1, Math.round(maxHp(m) * PREBOSS_DAMAGE_RATIO));
+    m.hp = Math.max(0, m.hp - dmg);
+    var note = "";
+    if (m.hp <= 0 && hasRelic("second_wind") && !battle.secondWindUsed) {
+      m.hp = 1; battle.secondWindUsed = true;
+      note = "（再起之證發動，以 1 HP 撐住）";
+    }
+    updateHuds();
+    toast("⚠ 魔王前哨：答錯了！" + SPECIES[m.sid].name + " 受到 " + dmg + " 點額外傷害！" + note);
+    return { dmg: dmg, fainted: m.hp <= 0 };
+  }
+
   function answerQuestion(i) {
     if (!battle || battle.phase !== "quiz") return;
     if (battle.wrongChoices.indexOf(i) >= 0) return;
@@ -2754,6 +3068,14 @@
       battle.attempt = 2;
       battle.wrongChoices.push(i);
       battle.stats.wrong++;
+      var pen1 = applyPreBossPenalty();
+      if (pen1 && pen1.fainted) {
+        battle.phase = "resolving";
+        $all(".opt").forEach(function (b) { b.disabled = true; });
+        save();
+        setTimeout(function () { if (battle && !battle.over) afterFaint(); }, 900);
+        return;
+      }
       renderQuiz();
       save();
     } else {
@@ -2765,9 +3087,12 @@
       if (btn2) btn2.classList.add("wrong");
       battle.phase = "resolving";
       $all(".opt").forEach(function (b) { b.disabled = true; });
+      var pen2 = applyPreBossPenalty();
       setTimeout(function () {
+        if (!battle || battle.over) return;
+        if (pen2 && pen2.fainted) { afterFaint(); return; }
         showExplain(ACTION_NAMES[battle.action] + "失敗！");
-      }, 400);
+      }, pen2 ? 900 : 400);
     }
   }
 
