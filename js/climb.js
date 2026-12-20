@@ -571,20 +571,28 @@
   }
 
   function enemyPools(act, weak) {
-    // v3.4：豐富各幕野生池（保留舊 ID，稀有單階偏後期）
+    // v3.6：豐富各幕野生池（含新進化階；隱藏系另由 hiddenEncounterPool 低機率插入）
     if (weak) {
       return {
         1: ["wm1", "wc1", "we1", "ws1", "wo1", "ym1", "xc1", "xe1", "xs1", "xo1", "ys1", "zc1", "ze1", "zs1", "yo1"],
         2: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2", "xm1", "yc1", "ye1", "ys1", "zo1", "zm1"],
-        3: ["wm2", "wc2", "we1", "ws1", "wo1", "xm1", "xc1", "xe2", "xs2", "xo2", "ym2", "zc2"]
+        3: ["wm2", "wc2", "we2", "ws2", "wo2", "xm2", "xc2", "xe2", "xs2", "xo2", "ym2", "zc2"]
       }[act] || ["wm1", "wc1", "we1", "ws1", "wo1"];
     }
     return {
       1: ["wm1", "wc1", "we1", "ws1", "wo1", "wm2", "wc2", "xm1", "xc1", "xe1", "xs1", "xo1", "ym1", "yc1", "ye1", "ys1", "yo1", "zm1", "zc1", "ze1", "zs1", "zo1"],
-      2: ["wm2", "wc2", "we2", "ws2", "wo2", "xm2", "xc2", "xe2", "xs2", "xo2", "ym2", "yc2", "ye2", "ys2", "yo2", "zm2", "zc2", "ze2", "zs2", "zo2"],
-      3: ["we2", "wo2", "wm2", "ws2", "wc2", "xm3", "xc3", "xe3", "xs3", "xo3", "ym2", "yc2", "ye2", "ys2", "yo2", "zm2", "zc2", "ze2", "zs2", "zo2", "um1", "uc1", "ue1", "us1", "uo1"],
-      4: ["m3", "c3", "e3", "s3", "o3", "xm3", "xc3", "xe3", "xs3", "xo3", "um1", "uc1", "ue1", "us1", "uo1", "we2", "wo2"]
+      2: ["wm2", "wc2", "we2", "ws2", "wo2", "xm2", "xc2", "xe2", "xs2", "xo2", "ym2", "yc2", "ye2", "ys2", "yo2", "zm2", "zc2", "ze2", "zs2", "zo2", "wm3", "wc3", "we3"],
+      3: ["we2", "wo2", "wm3", "ws3", "wc3", "we3", "wo3", "xm3", "xc3", "xe3", "xs3", "xo3", "ym3", "yc3", "ye3", "ys3", "yo3", "zm3", "zc3", "ze3", "zs3", "zo3", "um1", "uc1", "ue1", "us1", "uo1", "xm4", "xe4"],
+      4: ["m4", "c4", "e4", "s4", "o4", "m3", "c3", "e3", "xm4", "xc4", "xe4", "xs4", "xo4", "um2", "uc2", "ue2", "us2", "uo2", "wm3", "wo3", "we3"]
     }[act] || ["wm2", "wc2", "we2"];
+  }
+
+  function hiddenEncounterPool(act) {
+    // 野生隱藏以高階型態出現（捉到會重置回第一階 Lv1）
+    if (act <= 1) return ["hm2", "hc2", "he2", "hs2", "ho2"];
+    if (act === 2) return ["hm3", "hc3", "he3", "hs3", "ho3", "hm2", "hc2"];
+    if (act === 3) return ["hm3", "hc3", "he3", "hs3", "ho3", "hm4", "hc4", "he4"];
+    return ["hm4", "hc4", "he4", "hs4", "ho4", "hm3", "hc3", "he3", "hs3", "ho3"];
   }
 
   function randomRelicId(rng, owned) {
@@ -614,6 +622,7 @@
     relicById: relicById,
     difficultyFor: difficultyFor,
     enemyPools: enemyPools,
+    hiddenEncounterPool: hiddenEncounterPool,
     randomRelicId: randomRelicId,
     conflictsConsecutive: conflictsConsecutive
   };

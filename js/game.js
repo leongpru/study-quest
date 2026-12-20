@@ -36,6 +36,16 @@
   function deepClone(o) { return JSON.parse(JSON.stringify(o)); }
 
   function speciesOf(mon) { return SPECIES[mon.sid]; }
+  function isHiddenSpecies(sid) {
+    var sp = SPECIES[sid];
+    return !!(sp && (sp.hidden || sp.rarity === "hidden"));
+  }
+  function hiddenBadgeText(sid) {
+    return isHiddenSpecies(sid) ? "★ 隱藏稀有 " : "";
+  }
+  function wildName(sid) {
+    return hiddenBadgeText(sid) + SPECIES[sid].name;
+  }
   function subjectOfSpecies(sid) { return SPECIES[sid].subject; }
 
   function typesOf(monOrSid) {
@@ -136,6 +146,11 @@
       }
     }
   }
+  function isTopTierSpecies(sp) {
+    // v3.6：最終階段，或至少第 3 階（兼容舊存檔以 3 階為頂的進度）
+    if (!sp || sp.line === "boss") return false;
+    return !sp.evolvesTo || (sp.stage || 1) >= 3;
+  }
   function finaleUnlockedFor(s) {
     s = s || state;
     var act3 = (s.actsCleared || []).indexOf(3) >= 0 || (s.clearedFloors || []).indexOf(CFG.FINAL_BOSS_FLOOR) >= 0 || !!s.champion;
@@ -143,7 +158,7 @@
     var map = { math: false, chinese: false, english: false, science: false, social: false };
     (s.party || []).concat(s.box || []).forEach(function (m) {
       var sp = SPECIES[m.sid];
-      if (sp && sp.line !== "boss" && !sp.evolvesTo) map[sp.subject] = true;
+      if (isTopTierSpecies(sp)) map[sp.subject] = true;
     });
     D.SUBJECT_ORDER.forEach(function (k) { if (map[k]) maxed++; });
     var keys = (s.climbKeys || 0) >= (CFG.CLIMB_KEYS_FOR_FINALE || 3);
@@ -161,7 +176,7 @@
     return '<div class="finale-tracker pxbox">' +
       "<b>終幕解鎖條件</b>" +
       "<div>① 通關第三幕：" + (act3 ? "✔" : "尚未") + "</div>" +
-      "<div>② 五科各有一隻頂級進化（" + maxed + "/5）：" + badges + "</div>" +
+      "<div>② 五科各有一隻第3階以上（或最終階段）精靈（" + maxed + "/5）：" + badges + "</div>" +
       "<div>③ 火焰精英鑰匙（" + keys + "/" + need + "）🔥</div>" +
       (finaleUnlockedFor(state) ? '<div class="ok-line">已解鎖終幕・全知星龍！</div>' : "<div>三項齊備後可挑戰終幕。</div>") +
       "</div>";
@@ -300,7 +315,8 @@
    * 純前端、免伺服器：把整個存檔 JSON 壓縮（瀏覽器內建 CompressionStream；沒有就用內建簡易壓縮）
    * 再轉成 Base64 文字，加上格式標記與檢查碼，方便複製到另一部裝置貼上匯入。
    */
-  var SAVE_CODE_TAG = "SQ35";
+  var SAVE_CODE_TAG = "SQ36";
+  var SAVE_CODE_TAG_LEGACY = ["SQ35", "SQ36"];
   var SAVE_FILE_TAG = "xueshi-jingling-dungeon-save";
 
   function fnv1a(bytes) {
@@ -372,7 +388,7 @@
     if (!raw && state) raw = JSON.stringify(state);
     return raw;
   }
-  /** 產生存檔碼：SQ35-<Z|L|P>-<檢查碼>-<內容> */
+  /** 產生存檔碼：SQ36-/SQ35-<Z|L|P>-<檢查碼>-<內容> */
   function makeSaveCode() {
     var json = currentSaveJson();
     if (!json) return Promise.reject(new Error("no save"));
@@ -416,9 +432,9 @@
         return validateImportedSave(obj);
       }
       t = t.replace(/[\uFF01-\uFF5E]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); });
-      var mm = /^SQ35-([ZLP])-([0-9a-fA-F]{8})-([A-Za-z0-9\-_]+)$/.exec(t);
+      var mm = /^SQ3[56]-([ZLP])-([0-9a-fA-F]{8})-([A-Za-z0-9\-_]+)$/.exec(t);
       if (!mm) {
-        if (/^SQ35/i.test(t)) throw saveError(MSG_DAMAGED);
+        if (/^SQ3[56]/i.test(t)) throw saveError(MSG_DAMAGED);
         throw saveError("這不是「學識精靈地下城」的存檔碼。請確認貼上的是本遊戲匯出的存檔碼。目前的進度沒有改變。");
       }
       var method = mm[1], sum = mm[2].toLowerCase(), payload;
@@ -507,7 +523,7 @@
       '<div class="st-info" id="st-export-info"></div></div>' +
       '<div class="st-sec"><b>② 匯入：接續另一部裝置的進度</b>' +
       '<p class="st-note">把存檔碼貼在下面，或選擇存檔檔。匯入前會先請你確認；錯誤的存檔碼不會影響目前進度。</p>' +
-      '<textarea class="st-code" id="st-import-code" rows="3" placeholder="在這裡貼上存檔碼（SQ35-…）" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>' +
+      '<textarea class="st-code" id="st-import-code" rows="3" placeholder="在這裡貼上存檔碼（SQ36-…／舊版 SQ35-…）" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>' +
       '<div class="st-info st-error" id="st-import-msg" role="alert"></div>' +
       '<div class="st-btns"><button class="btn btn-primary btn-small" id="st-import">讀取存檔碼</button>' +
       '<label class="btn btn-small st-file-label" for="st-file">選擇存檔檔</label>' +
@@ -836,8 +852,16 @@
   /* ======================= 進化 ======================= */
   function evoNeed(sp) {
     var E = CFG.EVOLUTION;
-    if (sp.stage === 1) return { count: E.STAGE2, level: E.STAGE2_LEVEL || 1 };
-    return { count: E.STAGE3, level: E.STAGE3_LEVEL || 1 };
+    var need;
+    if (sp.stage === 1) need = { count: E.STAGE2, level: E.STAGE2_LEVEL || 1 };
+    else if (sp.stage === 2) need = { count: E.STAGE3, level: E.STAGE3_LEVEL || 1 };
+    else if (sp.stage === 3) need = { count: E.STAGE4 || 55, level: E.STAGE4_LEVEL || 22 };
+    else need = { count: E.STAGE5 || 80, level: E.STAGE5_LEVEL || 26 };
+    if (sp.hidden || sp.rarity === "hidden") {
+      var mult = E.HIDDEN_STAGE_MULT || 1.15;
+      need = { count: Math.ceil(need.count * mult), level: need.level + 1 };
+    }
+    return need;
   }
   function evoTarget(mon) {
     var sp = SPECIES[mon.sid];
@@ -853,7 +877,11 @@
     var count = state.subjectCorrect[sp.subject] || 0;
     if (!sp.evolvesTo) return { text: sp.line === "boss" ? "" : "已是最終階段", pct: 100, count: count, need: count };
     var need = evoNeed(sp);
-    var from = sp.stage === 1 ? 0 : CFG.EVOLUTION.STAGE2;
+    var from = 0;
+    if (sp.stage === 2) from = CFG.EVOLUTION.STAGE2;
+    else if (sp.stage === 3) from = CFG.EVOLUTION.STAGE3;
+    else if (sp.stage === 4) from = CFG.EVOLUTION.STAGE4 || CFG.EVOLUTION.STAGE3;
+    else if (sp.stage >= 5) from = CFG.EVOLUTION.STAGE5 || CFG.EVOLUTION.STAGE4 || CFG.EVOLUTION.STAGE3;
     var pct = clamp((count - from) / Math.max(1, need.count - from), 0, 1) * 100;
     var lvOk = (mon.level || 1) >= need.level;
     var text = SUBJECTS[sp.subject].name + "答對 " + count + "／" + need.count + " 題　＋　Lv" + need.level +
@@ -866,7 +894,7 @@
     allOwned().forEach(function (mon) {
       var guard = 0;
       var to = evoTarget(mon);
-      while (to && guard++ < 3) {
+      while (to && guard++ < 6) {
         var fromSid = mon.sid;
         var ratio = mon.hp / Math.max(1, maxHp(mon));
         mon.sid = to;
@@ -1465,7 +1493,20 @@
     var diff = window.Climb.difficultyFor(state.climbAct, row, "monster");
     var pool = window.Climb.enemyPools(state.climbAct, !!diff.weakPool);
     var sid = pool[randInt(pool.length)];
+    var hChanceFarm = state.climbAct >= 3 ? 0.05 : (state.climbAct >= 2 ? 0.025 : 0);
+    if (Math.random() < hChanceFarm) {
+      var hPoolF = window.Climb.hiddenEncounterPool(state.climbAct);
+      if (hPoolF && hPoolF.length) sid = hPoolF[randInt(hPoolF.length)];
+    }
     var enemy = makeEnemy(sid, diff.level);
+    if (isHiddenSpecies(sid)) {
+      enemy.level = Math.max(enemy.level, diff.level + 3);
+      enemy.iv.hp = Math.min(31, (enemy.iv.hp || 0) + 8);
+      enemy.iv.atk = Math.min(31, (enemy.iv.atk || 0) + 8);
+      enemy.iv.def = Math.min(31, (enemy.iv.def || 0) + 6);
+      enemy.iv.spd = Math.min(31, (enemy.iv.spd || 0) + 6);
+      enemy.hp = maxHp(enemy);
+    }
     state.dexSeen[sid] = true;
     var first = 0;
     for (var i = 0; i < state.party.length; i++) if (state.party[i].hp > 0) { first = i; break; }
@@ -1506,10 +1547,9 @@
     renderBattle();
     var intro;
     if (battle.double) {
-      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪・雙打」——野生的 " +
-        SPECIES[battle.enemies[0].sid].name + " 與 " + SPECIES[battle.enemies[1].sid].name + " 同時出現了！";
+      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪・雙打」——野生的 " + wildName(battle.enemies[0].sid) + " 與 " + wildName(battle.enemies[1].sid) + " 同時出現了！";
     } else {
-      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪」——野生的 " + SPECIES[enemy.sid].name + " 出現了！（刷怪不會前進地圖）";
+      intro = window.Climb.actMeta(state.climbAct).name + " R" + (row + 1) + "「同層刷怪」——野生的 " + wildName(enemy.sid) + " 出現了！（刷怪不會前進地圖）";
     }
     say(intro, function () {
       if (battle.double) {
@@ -1535,11 +1575,33 @@
         while (tries < 6 && waves.length && waves[waves.length - 1].sid === sid && pool.length > 1) {
           sid = pool[randInt(pool.length)]; tries++;
         }
+        // v3.6：中後期／精英有低機率遭遇隱藏稀有（以高階型態出現）
+        if (!diff.boss) {
+          var hChance = 0;
+          if (state.climbAct >= 2) hChance = 0.04;
+          if (state.climbAct >= 3) hChance = 0.07;
+          if (state.climbAct >= 4) hChance = 0.10;
+          if (node.type === "elite" || node.type === "burn_elite") hChance += 0.06;
+          if (node.row >= 10) hChance += 0.03;
+          if (Math.random() < hChance) {
+            var hPool = window.Climb.hiddenEncounterPool(state.climbAct);
+            if (hPool && hPool.length) sid = hPool[randInt(hPool.length)];
+          }
+        }
       }
       var lv = diff.level + (i > 0 && !diff.boss ? Math.floor(i / 2) : 0);
       if (diff.boss && i === count - 1) lv = diff.level;
       if (node.type === "burn_elite") lv += 1;
       var enemy = makeEnemy(sid, lv);
+      if (isHiddenSpecies(sid)) {
+        enemy.level = Math.max(enemy.level, lv + 3);
+        enemy.iv.hp = Math.min(31, (enemy.iv.hp || 0) + 8);
+        enemy.iv.atk = Math.min(31, (enemy.iv.atk || 0) + 8);
+        enemy.iv.def = Math.min(31, (enemy.iv.def || 0) + 6);
+        enemy.iv.spd = Math.min(31, (enemy.iv.spd || 0) + 6);
+        enemy.hp = maxHp(enemy);
+        enemy._hiddenRare = true;
+      }
       if (node.type === "burn_elite") {
         enemy.iv.hp = Math.min(31, (enemy.iv.hp || 0) + 10);
         enemy.iv.atk = Math.min(31, (enemy.iv.atk || 0) + 6);
@@ -2026,11 +2088,15 @@
         var caught = state.dexCaught[id];
         var seen = state.dexSeen[id];
         var no = ("00" + globalNo).slice(-3);
+        var isHidden = !!(sp.hidden || sp.rarity === "hidden");
         if (!seen) {
-          sections += '<div class="dex-cell unknown"><div>#' + no + '</div><div>？？？</div></div>';
+          sections += '<div class="dex-cell unknown' + (isHidden ? " dex-hidden" : "") + '"><div>#' + no + '</div><div>' +
+            (isHidden ? "★？？？" : "？？？") + "</div></div>";
           return;
         }
-        sections += '<div class="dex-cell"><div>#' + no + "</div><div class='m-sprite' data-sprite-name='" +
+        sections += '<div class="dex-cell' + (isHidden ? " dex-hidden" : "") + '"><div>#' + no +
+          (isHidden ? ' <span class="tag-hidden-mini">★隱藏</span>' : "") +
+          "</div><div class='m-sprite' data-sprite-name='" +
           sp.sprite + "' data-scale='2'></div><div>" + (caught ? esc(sp.name) : "？？？") +
           "</div>" + (caught ? typeBadgesHtml(id) : "") + "</div>";
       });
@@ -2542,11 +2608,15 @@
     var namePrefix = opts.boss ? "頭目 " : "";
     var activeMark = opts.active ? "✦ " : "";
     var targetMark = opts.targeted ? "◎ " : "";
+    var hiddenMark = (sp.hidden || sp.rarity === "hidden") ? "★ " : "";
     el.classList.toggle("hud-active", !!opts.active);
     el.classList.toggle("hud-target", !!opts.targeted);
+    el.classList.toggle("hud-hidden", !!(sp.hidden || sp.rarity === "hidden"));
     el.innerHTML =
-      '<div class="hud-row"><span class="hud-name">' + targetMark + activeMark + namePrefix + esc(sp.name) + '</span><span class="hud-lv">Lv' + mon.level + "</span></div>" +
-      '<div class="hud-tags">' + typeBadgesHtml(mon.sid) + statusHtml(mon, opts.extraStatus || "") + stagesHtml(stages || { atk: 0, def: 0, spd: 0 }) +
+      '<div class="hud-row"><span class="hud-name">' + targetMark + activeMark + hiddenMark + namePrefix + esc(sp.name) + '</span><span class="hud-lv">Lv' + mon.level + "</span></div>" +
+      '<div class="hud-tags">' + typeBadgesHtml(mon.sid) +
+      ((sp.hidden || sp.rarity === "hidden") ? '<span class="tag tag-hidden">★ 隱藏稀有</span>' : "") +
+      statusHtml(mon, opts.extraStatus || "") + stagesHtml(stages || { atk: 0, def: 0, spd: 0 }) +
       (opts.boss ? '<span class="tag" style="background:#f2bfae">無法捕捉</span>' :
         (opts.capturable && r < CFG.CAPTURE_HP_RATIO ? '<span class="tag" style="background:#ffe08a">可捕捉！</span>' : "")) + "</div>" +
       '<div class="hud-hpbar"><span class="hp-label">HP</span><div class="bar' + hpClass(r) + '"><i style="width:' + (r * 100) + '%"></i></div></div>' +
@@ -2858,7 +2928,11 @@
     if (e.status && CFG.STATUS_CATCH_MULT[e.status]) statusMult = CFG.STATUS_CATCH_MULT[e.status];
     var ballMult = CFG.BALL_MULT[ballKey] || 1;
     var relicMult = hasRelic("catch_glove") ? 1.2 : 1;
-    return clamp(base * statusMult * ballMult * relicMult * 0.85, 0.05, 0.95);
+    var spMult = 1;
+    var spE = SPECIES[e.sid];
+    if (spE && typeof spE.catchMult === "number") spMult = spE.catchMult;
+    else if (spE && (spE.hidden || spE.rarity === "hidden")) spMult = 0.30;
+    return clamp(base * statusMult * ballMult * relicMult * spMult * 0.85, 0.03, 0.95);
   }
 
   function useBall(ballKey) {
@@ -3315,10 +3389,24 @@
         window.SFX.play("caught");
         var e = battle.enemy;
         var em0 = $("#enemy-mon"); if (em0) em0.classList.add("fainted");
-        var mon = makeMon(e.sid, e.level);
+        var caughtSp = SPECIES[e.sid];
+        var catchSid = e.sid;
+        var catchLevel = e.level;
+        var hiddenReset = false;
+        if (caughtSp && (caughtSp.hidden || caughtSp.rarity === "hidden")) {
+          catchSid = caughtSp.baseStageId || e.sid.replace(/\d+$/, "1");
+          catchLevel = 1;
+          hiddenReset = true;
+          state.dexSeen[e.sid] = true;
+          state.dexCaught[e.sid] = true;
+          state.dexSeen[catchSid] = true;
+        }
+        var mon = makeMon(catchSid, catchLevel);
         mon.iv = e.iv ? deepClone(e.iv) : mon.iv;
         mon.nature = e.nature || mon.nature;
-        mon.hp = Math.max(1, Math.min(maxHp(mon), e.hp || 1));
+        mon.exp = 0;
+        mon.hp = maxHp(mon);
+        if (!hiddenReset) mon.hp = Math.max(1, Math.min(maxHp(mon), e.hp || 1));
         var where = addCaught(mon);
         checkEvolutions();
         // 捕捉成功：視為這隻被收服，移出波次勝利條件——直接清關該波並視同擊敗
@@ -3328,6 +3416,9 @@
         battle.over = true;
         var msg = (half ? "險勝收服！" : "收服成功！") + SPECIES[e.sid].name + " 成為你的夥伴了！（🪙 +" + gold + "）" +
           (where === "box" ? "隊伍已滿，已送到保管箱。" : "已加入隊伍。");
+        if (hiddenReset) {
+          msg += "★ 隱藏精靈的力量收斂了——它回到 Lv1・第一階（" + SPECIES[catchSid].name + "），需要重新慢慢養成，練成後會非常強大！";
+        }
         say(msg, function () {
           // 捕捉後跳過剩餘波次？較合理：收服當前這隻後若還有下一隻就繼續
           battle.over = false;
@@ -3861,8 +3952,7 @@
     var map = { math: false, chinese: false, english: false, science: false, social: false };
     allOwned().forEach(function (m) {
       var sp = SPECIES[m.sid];
-      if (sp && sp.line !== "boss" && !sp.evolvesTo) {
-        map[sp.subject] = true;
+      if (isTopTierSpecies(sp)) { map[sp.subject] = true;
       }
     });
     return map;
@@ -3886,9 +3976,9 @@
     }).join(" ");
     var status = hiddenBossUnlocked()
       ? '<span style="color:#2f7d3a;font-weight:900">✔ 已解鎖！可挑戰第 11 層「全知星龍」</span>'
-      : "條件：" + (f10 ? "✔" : "○") + "通過第10層 ＋ " + cnt + "/5 科精靈達頂級進化";
+      : "條件：" + (f10 ? "✔" : "○") + "通過第10層 ＋ " + cnt + "/5 科精靈達第3階以上";
     return '<div style="margin-top:6px;padding-top:6px;border-top:2px dashed #c9bd97;font-size:12px">' +
-      "<b>👑 隱藏大魔王解鎖進度（" + cnt + "/5 科頂級）</b>" +
+      "<b>👑 隱藏大魔王解鎖進度（" + cnt + "/5 科第3階＋）</b>" +
       '<div style="display:flex;flex-wrap:wrap;gap:4px;margin:4px 0">' + badges + "</div>" +
       "<div>" + status + "</div></div>";
   }
