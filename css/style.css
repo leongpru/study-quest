@@ -886,3 +886,11 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   color: #fff6d6; text-shadow: 1px 1px 0 #1b2a14, -1px 1px 0 #1b2a14, 1px -1px 0 #1b2a14, -1px -1px 0 #1b2a14;
   pointer-events: none; white-space: nowrap;
 }
+
+
+/* v3.6 hidden rare */
+.tag-hidden { background: linear-gradient(90deg,#5a2a8a,#c070ff); color: #fff8e0; font-weight: 800; border: 2px solid #2a1040; }
+.tag-hidden-mini { background: #6a30a0; color: #ffe9a0; font-size: 10px; padding: 1px 4px; border-radius: 4px; margin-left: 2px; }
+.dex-cell.dex-hidden { border-color: #8a40c0; box-shadow: inset 0 0 0 2px #e0c0ff; }
+.dex-cell.dex-hidden.unknown { background: #b8a0c8; }
+.hud-hidden .hud-name { color: #7a20b0; text-shadow: 0 0 4px #e0b0ff; }
