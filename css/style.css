@@ -942,3 +942,11 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .box-sell-final { margin: 6px 0 10px; font-size: 14px; }
 .box-sell-actions { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; }
 .box-sell-actions .btn { min-width: 120px; }
+
+/* v3.8.2 連擊暴擊特效 */
+.log-badge.crit-hit {
+  background: #ff1744;
+  color: #fff;
+  font-weight: 800;
+  box-shadow: 0 0 8px rgba(255, 23, 68, 0.65);
+}
