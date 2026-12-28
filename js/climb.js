@@ -14,7 +14,8 @@
     elite: { id: "elite", name: "精英", icon: "💀", color: "#8a3030" },
     burn_elite: { id: "burn_elite", name: "火焰精英", icon: "🔥", color: "#c04810" },
     rest: { id: "rest", name: "休息處", icon: "🏕", color: "#3a7a4a" },
-    shop: { id: "shop", name: "商店", icon: "🪙", color: "#8a6a20" },
+    trial: { id: "trial", name: "學識試煉", icon: "🎓", color: "#3b6ea5" },
+    review: { id: "review", name: "錯題補給", icon: "🃏", color: "#2e8b7a" },
     treasure: { id: "treasure", name: "寶箱", icon: "📦", color: "#b09020" },
     event: { id: "event", name: "？？？", icon: "❓", color: "#5a4a8a" },
     boss: { id: "boss", name: "頭目", icon: "👑", color: "#5a1020" }
@@ -99,7 +100,7 @@
     if (row === 8) return ["treasure"];
     if (row === 13) return ["rest"];
     if (row === 14) return ["boss"];
-    var types = ["monster", "monster", "monster", "event", "shop"];
+    var types = ["monster", "monster", "monster", "event", "trial", "review"];
     if (!isProtectedRow(row)) {
       types.push("elite", "elite", "rest");
       if (act < 4) types.push("burn_elite");
@@ -110,7 +111,7 @@
   }
 
   function conflictsConsecutive(a, b) {
-    var heavy = { rest: 1, elite: 1, burn_elite: 1, shop: 1 };
+    var heavy = { rest: 1, elite: 1, burn_elite: 1, trial: 1, review: 1 };
     if (!heavy[a] || !heavy[b]) return false;
     // elite and burn_elite both count as elite family
     var fa = (a === "elite" || a === "burn_elite") ? "elite" : a;
@@ -204,7 +205,7 @@
           if (r === 13) { chosen = "rest"; break; }
           if (r === 14) { chosen = "boss"; break; }
           // Avoid too many shops/rests in same row
-          if ((ty === "shop" || ty === "rest") && usedInRow[ty]) continue;
+          if ((ty === "trial" || ty === "review" || ty === "rest") && usedInRow[ty]) continue;
           if (ty === "burn_elite" && usedInRow.burn_elite) continue;
           if (ty === "elite" && (usedInRow.elite || 0) >= 2) continue;
           chosen = ty;
@@ -237,7 +238,7 @@
             children.forEach(function (ch) {
               if (childTypes[ch.type] && ch.type !== "monster" && ch.type !== "boss" && ch.type !== "treasure" && ch.type !== "rest") {
                 // reassign
-                var alt = ["monster", "event", "shop", "elite"].filter(function (t) {
+                var alt = ["monster", "event", "trial", "review", "elite"].filter(function (t) {
                   if (isProtectedRow(ch.row) && (t === "elite" || t === "rest")) return false;
                   return !childTypes[t] && !conflictsConsecutive(node.type, t);
                 });
@@ -267,13 +268,13 @@
         for (var rr = 0; rr < rows.length; rr++) {
           for (var cc = 0; cc < rows[rr].length; cc++) {
             var p = rows[rr][cc];
-            if (p.next.indexOf(node.id) >= 0 && (isEliteFamily(p.type) || p.type === "shop" || p.type === "rest")) return false;
+            if (p.next.indexOf(node.id) >= 0 && (isEliteFamily(p.type) || p.type === "trial" || p.type === "rest")) return false;
           }
         }
         // children
         for (var i = 0; i < node.next.length; i++) {
           var ch = findNode(rows, node.next[i]);
-          if (ch && (isEliteFamily(ch.type) || ch.type === "shop" || ch.type === "rest")) return false;
+          if (ch && (isEliteFamily(ch.type) || ch.type === "trial" || ch.type === "rest")) return false;
         }
         return true;
       }
@@ -378,7 +379,7 @@
             if (!seen[ch.type]) { seen[ch.type] = true; return; }
             var burnCount = 0;
             rows.forEach(function (row) { row.forEach(function (n) { if (n.type === "burn_elite") burnCount++; }); });
-            var alts = ["event", "shop", "elite", "burn_elite", "monster"];
+            var alts = ["event", "trial", "review", "elite", "burn_elite", "monster"];
             var chosen = "monster";
             for (var a = 0; a < alts.length; a++) {
               var t = alts[a];
@@ -406,7 +407,7 @@
       rows.forEach(function (row) { row.forEach(function (n) { if (n.type === "burn_elite") burnNow++; }); });
       if (!burnNow) {
         var placedBurn = false;
-        var prefer = ["monster", "event", "elite", "shop"];
+        var prefer = ["monster", "event", "elite", "trial"];
         for (var pi = 0; pi < prefer.length && !placedBurn; pi++) {
           for (var br = 5; br <= 12 && !placedBurn; br++) {
             if (br === 8) continue;

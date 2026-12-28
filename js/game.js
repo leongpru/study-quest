@@ -185,11 +185,29 @@
     if (!state.climbMap) return null;
     return window.Climb.findNode(state.climbMap.rows, id);
   }
+  /* v3.8.9：舊存檔可能保存了含「商店」格的地圖；新版已刪商店格，舊商店格進入時改走學識試煉。
+     讀格子資料時一律經這裡，未知格子名也不會令畫面出錯。 */
+  var LEGACY_NODE_TYPES = {
+    shop: { id: "shop", name: "學識試煉（舊商店）", icon: "🎓", color: "#3b6ea5" }
+  };
+  function climbNodeType(type) {
+    var types = (window.Climb && window.Climb.NODE_TYPES) || {};
+    return types[type] || LEGACY_NODE_TYPES[type] || { id: type, name: "節點", icon: "❔", color: "#6a6a6a" };
+  }
+  function migrateLegacyClimbMap(s) {
+    if (!s || !s.climbMap || !s.climbMap.rows) return;
+    s.climbMap.rows.forEach(function (row) {
+      (row || []).forEach(function (n) {
+        if (n && n.type === "shop") { n.type = "trial"; n.legacyShop = true; }
+      });
+    });
+  }
   function beginAct(act) {
     state.climbAct = act;
     state.climbPath = [];
     state.climbNode = null;
     state.climbEventPity = 0;
+    state.climbBuffs = {};
     // new map with shifted seed per act
     state.climbMap = window.Climb.generateAct(state.climbSeed + act * 10007, act);
     state.climbAvailable = state.climbMap.rows[0].map(function (n) { return n.id; });
@@ -298,6 +316,7 @@
     } else {
       if (!s.climbMap) ensureClimbMap(s);
     }
+    migrateLegacyClimbMap(s);
     // v3.3 金幣經濟改制：舊存檔金幣與再訓練費用按比例換算一次（只換一次）
     if (!ecoAlready) {
       if (typeof s.gold === "number") s.gold = Math.max(CFG.GOLD_START, Math.round(s.gold / 15));
@@ -1064,10 +1083,12 @@
       menu.innerHTML =
         '<button class="btn btn-primary" data-act="continue" id="btn-continue">繼續冒險</button>' +
         '<button class="btn" data-act="new" id="btn-new">新的冒險</button>' +
-        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>';
+        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>' +
+        '<button class="btn" data-act="help" id="btn-title-help">❓ 遊戲說明</button>';
     } else {
       menu.innerHTML = '<button class="btn btn-primary" data-act="new" id="btn-new">開始冒險</button>' +
-        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>';
+        '<button class="btn" data-act="import" id="btn-title-import">💾 匯入存檔碼</button>' +
+        '<button class="btn" data-act="help" id="btn-title-help">❓ 遊戲說明</button>';
     }
     $all("button", menu).forEach(function (b) {
       b.onclick = function () {
@@ -1089,6 +1110,8 @@
           }
         } else if (b.getAttribute("data-act") === "import") {
           openSaveTransfer();
+        } else if (b.getAttribute("data-act") === "help") {
+          if (window.GameHelp) window.GameHelp.open("quick");
         } else if (saved) {
           confirmModal("開始新的冒險？", "目前的存檔（" + esc(saved.trainerName) + "）會被清除，確定嗎？", function () {
             try { localStorage.removeItem(CFG.SAVE_KEY); } catch (e) {}
@@ -1240,6 +1263,8 @@
       '<button class="btn" id="btn-notes">錯題筆記</button>' +
       '<button class="btn" id="btn-chart">屬性相剋表</button>' +
       '<button class="btn" id="btn-mastery">五科進度</button>' +
+      '<button class="btn" id="btn-leaderboard">🏆 年度榜</button>' +
+      '<button class="btn" id="btn-help">❓ 說明</button>' +
       '<button class="btn" id="btn-sound">音效：' + (state.settings.sound !== false ? "開" : "關") + "</button>" +
       '<button class="btn btn-danger" id="btn-reset">重新開始</button>' +
       '<button class="btn btn-save" id="btn-save-transfer" title="匯出／匯入存檔碼，換裝置接續進度">💾 存檔轉移</button>' +
@@ -1291,6 +1316,8 @@
     $("#btn-notes").onclick = openNotes;
     $("#btn-chart").onclick = openTypeChart;
     if ($("#btn-mastery")) $("#btn-mastery").onclick = function () { modal("五科全能進度", fiveSubjectProgressHtml()); };
+    if ($("#btn-leaderboard")) $("#btn-leaderboard").onclick = function () { openLeaderboard(); };
+    if ($("#btn-help")) $("#btn-help").onclick = function () { if (window.GameHelp) window.GameHelp.open(); };
     $("#btn-relics").onclick = function () { modal("持有遺物", relicsHtml()); };
     $("#btn-finale-info").onclick = function () { modal("終幕・全知星龍", finaleUnlockHtml()); };
     if ($("#btn-enter-finale")) $("#btn-enter-finale").onclick = function () {
@@ -1408,7 +1435,7 @@
     var enter = $("#enter-node");
     if (enter && climbCursor) {
       var cn = findClimbNode(climbCursor);
-      var tt = cn ? window.Climb.NODE_TYPES[cn.type].name : "節點";
+      var tt = cn ? climbNodeType(cn.type).name : "節點";
       enter.textContent = "進入：" + tt;
     }
   }
@@ -1437,16 +1464,11 @@
       doClimbRest(node);
       return;
     }
+    if (type === "trial") { doClimbTrial(node); return; }
+    if (type === "review") { doClimbReview(node); return; }
     if (type === "shop") {
-      // 進入即佔點（與尖塔商店相同）；關閉或離開都會留在下一分岔
-      if (state.climbPath.indexOf(node.id) < 0) {
-        state.climbPath.push(node.id);
-        state.climbNode = node.id;
-        state.climbAvailable = (node.next || []).slice();
-        climbCursor = state.climbAvailable[0] || null;
-        save();
-      }
-      openShop({ fromClimb: true, node: node, alreadyMarked: true });
+      // 向下相容舊地圖：改走學識試煉
+      doClimbTrial(node);
       return;
     }
     if (type === "treasure") { doClimbTreasure(node); return; }
@@ -1724,7 +1746,7 @@
     finalizeDoubleBattle(diff, poolForDouble, node.type === "elite" || node.type === "burn_elite");
     if (noHiddenN) replaceHiddenEnemies(poolForDouble);
     renderBattle();
-    var label = window.Climb.NODE_TYPES[node.type].name;
+    var label = climbNodeType(node.type).name;
     var intro;
     if (battle.double) {
       intro = metaActLine() + "「" + label + "・雙打」——野生的 " + SPECIES[battle.enemies[0].sid].name +
@@ -1814,6 +1836,114 @@
     });
   }
 
+
+  function climbGuardShield() {
+    var g = state && state.climbBuffs ? Number(state.climbBuffs.guardShield) || 0 : 0;
+    return Math.max(0, Math.min(0.8, g));
+  }
+
+  function ensureSeasonBuffs() {
+    if (!state.climbBuffs) state.climbBuffs = {};
+    return state.climbBuffs;
+  }
+
+  /* v3.8.9：試煉題目鎖定在該節點。
+     以前可以按「關閉」再重新進入，每次都會重抽題，等於可以揀識做的題先答。
+     現在第一次進入時抽題並存入存檔；關閉只是暫時收起，再進入（或重新載入）仍是同一條題，
+     直到答題（答對或答錯）為止。關閉不會令小朋友卡住，也不能刷題。 */
+  function trialQuestionFor(node) {
+    var act = state.climbAct || 1;
+    var lock = state.climbTrialLock;
+    if (lock && lock.nodeId === node.id && (lock.act || 1) === act && lock.q && lock.q.options &&
+        typeof lock.q.answerIndex === "number") {
+      return lock.q;
+    }
+    var tier = Math.min(3, act);
+    var subj = pick(D.SUBJECT_ORDER);
+    var q = drawQuestion(tier, subj);
+    state.climbTrialLock = { nodeId: node.id, act: act, q: deepClone(q) };
+    save();
+    return state.climbTrialLock.q;
+  }
+
+  function doClimbTrial(node) {
+    var act = state.climbAct || 1;
+    var q = trialQuestionFor(node);
+    var body =
+      '<div class="quiz-meta">' + subjectTag(q.subject) +
+      ' <span class="tag tier-' + q.tier + '">' + D.TIER_NAMES[q.tier] + '</span></div>' +
+      '<p style="font-weight:700;margin:8px 0">' + esc(q.question) + '</p>' +
+      '<div id="trial-opts" style="display:grid;gap:6px"></div>';
+    var bd = modal("🎓 學識試煉（答對拿獎勵）", body, "", function (root) {
+      var closeBtn = $("#modal-close", root);
+      if (closeBtn) {
+        closeBtn.textContent = "暫時關閉";
+        closeBtn.title = "暫時關閉；再進入這個節點仍是同一條題";
+      }
+      var wrap = $("#trial-opts", root);
+      q.options.forEach(function (opt, idx) {
+        var b = document.createElement("button");
+        b.className = "btn opt";
+        b.innerHTML = '<span class="letter">' + (idx + 1) + '</span><span>' + esc(opt) + '</span>';
+        b.onclick = function () {
+          if (b.disabled) return;
+          wrap.querySelectorAll("button").forEach(function (x) { x.disabled = true; });
+          var ok = idx === q.answerIndex;
+          state.climbTrialLock = null;
+          if (ok) {
+            window.SFX.play("correct");
+            state.subjectCorrect[q.subject] = (state.subjectCorrect[q.subject] || 0) + 2;
+            var goldGain = 4 + act * 2;
+            state.gold += goldGain;
+            state.bag.cutcard = (state.bag.cutcard || 0) + 1;
+            checkEvolutions();
+            save();
+            closeModal();
+            showEvolutionThen(function () {
+              completeClimbNode(node, {
+                message: "🎓 試煉通過！🪙 +" + goldGain + "、進化進度 +2、刪去卡 +1"
+              });
+            });
+          } else {
+            window.SFX.play("wrong");
+            recordWrong(q);
+            closeModal();
+            completeClimbNode(node, {
+              message: "試煉未通過，題目已收錄進錯題筆記。正解：" + q.options[q.answerIndex]
+            });
+          }
+        };
+        wrap.appendChild(b);
+      });
+    });
+    return bd;
+  }
+
+  function doClimbReview(node) {
+    var notes = state.wrongNotes || [];
+    var buffs = ensureSeasonBuffs();
+    var targetQ = notes.length ? notes[notes.length - 1] : null;
+    var body = targetQ
+      ? ('<p>錯題補給站：先複習你最近答錯的一題，即可獲得本幕增益！</p>' +
+         '<div class="note"><div class="n-meta">' + SUBJECTS[targetQ.subject].name + '</div>' +
+         '<div class="n-q">' + esc(targetQ.question) + '</div>' +
+         '<div class="n-a">重點：' + esc(targetQ.options[targetQ.answerIndex]) + '</div>' +
+         '<div class="n-e">' + esc(targetQ.explanation) + '</div></div>')
+      : '<p>目前沒有錯題紀錄！完成補給站可直接領取本幕「首次答對加倍金幣」增益。</p>';
+    var bd = modal("🃏 錯題補給站", body, '<button class="btn btn-primary" id="rev-ok">完成複習並領取增益</button>');
+    $("#rev-ok", bd).onclick = function () {
+      buffs.doubleFirstTryGold = true;
+      buffs.guardShield = Math.max(buffs.guardShield || 0, 0.2);
+      state.bag.hintcard = (state.bag.hintcard || 0) + 1;
+      window.SFX.play("heal");
+      closeModal();
+      completeClimbNode(node, {
+        message: "🃏 補給完成！獲得提示卡 +1 與本幕護盾／首答加倍增益"
+      });
+    };
+    return bd;
+  }
+
   function doClimbTreasure(node) {
     var rng = window.Climb.mulberry32((state.climbSeed || 1) ^ (node.row * 999 + state.climbAct * 77 + state.climbPath.length));
     var gold = 4 + Math.floor(rng() * 4) + state.climbAct; // v3.3：約 5～10 金幣
@@ -1835,7 +1965,8 @@
     var kind;
     if (roll < fightChance) kind = "fight";
     else if (roll < fightChance + 0.22) kind = "treasure";
-    else if (roll < fightChance + 0.40) kind = "shop";
+    else if (roll < fightChance + 0.32) kind = "trial";
+    else if (roll < fightChance + 0.44) kind = "review";
     else kind = "boon";
 
     if (kind === "fight") {
@@ -1849,7 +1980,8 @@
     }
     state.climbEventPity = pity + 1;
     if (kind === "treasure") { doClimbTreasure(node); return; }
-    if (kind === "shop") { openShop({ fromClimb: true, node: node }); return; }
+    if (kind === "trial") { doClimbTrial(node); return; }
+    if (kind === "review") { doClimbReview(node); return; }
     // boon
     var options = [
       { t: "發現補品，全體回復 35% HP", fn: function () {
@@ -2312,6 +2444,63 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
     modal("錯題筆記（" + notes.length + "）", body);
   }
 
+
+  function openLeaderboard() {
+    var lb = window.AnnualLeaderboard;
+    var year = lb ? lb.currentSeasonYear() : new Date().getFullYear();
+    var savedClass = "";
+    try { savedClass = localStorage.getItem("sq_class_code") || ""; } catch (e) {}
+    var body =
+      '<div class="lb-controls" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+      '<label>班級／組別：<input id="lb-class" value="' + esc(savedClass || "4A") + '" maxlength="16" style="width:110px;padding:4px 6px"></label>' +
+      '<button class="btn btn-small" id="lb-refresh">重新整理</button>' +
+      '<button class="btn btn-small btn-primary" id="lb-submit-now">上傳我的年度分數</button>' +
+      '</div>' +
+      '<div id="lb-status" style="font-size:13px;color:#5a5548;margin-bottom:6px">賽季：' + year + ' 年（每年 1 月 1 日 00:00 重置計算）</div>' +
+      '<div id="lb-table-wrap">載入中…</div>';
+    var bd = modal("🏆 " + year + " 年度排行榜", body, "", function (root) {
+      function loadList() {
+        var cls = ($("#lb-class", root).value || "default").trim() || "default";
+        try { localStorage.setItem("sq_class_code", cls); } catch (e) {}
+        if (!lb) { $("#lb-table-wrap", root).textContent = "未載入排行榜模組"; return; }
+        lb.fetchLeaderboard({ year: year, classCode: cls }).then(function (res) {
+          var modeText = res.mode === "cloud" ? "雲端同步" : "本機／同裝置備援（尚未設定 Supabase）";
+          $("#lb-status", root).textContent = "賽季：" + year + " 年・組別：" + cls + "・模式：" + modeText;
+          if (!res.rows || !res.rows.length) {
+            $("#lb-table-wrap", root).innerHTML = "<p>今年度這個組別還沒有分數，打贏一場就會自動登錄！</p>";
+            return;
+          }
+          var rowsHtml = res.rows.map(function (r, idx) {
+            return "<tr><td>#" + (idx + 1) + "</td><td><b>" + esc(r.player_name) + "</b></td><td>" +
+              (r.score || 0) + "</td><td>" + (r.wins || 0) + "</td><td>" + (r.max_streak || 0) + "</td></tr>";
+          }).join("");
+          $("#lb-table-wrap", root).innerHTML =
+            '<table class="chart-table"><tr><th>名次</th><th>玩家</th><th>年度積分</th><th>勝場</th><th>最高連擊</th></tr>' +
+            rowsHtml + "</table>";
+        });
+      }
+      $("#lb-refresh", root).onclick = loadList;
+      $("#lb-submit-now", root).onclick = function () {
+        if (!lb || !state) return;
+        var cls = ($("#lb-class", root).value || "default").trim() || "default";
+        var sum = lb.getSeasonSummary ? lb.getSeasonSummary(year) : { seasonScore: 0, uniqueWins: 0, maxStreak: 0 };
+        var sc = lb.computeScore(state, { crits: 0, maxStreak: sum.maxStreak || 0 });
+        lb.submitScore({
+          classCode: cls,
+          playerName: state.trainerName,
+          score: sc,
+          wins: Math.max(state.battlesWon || 0, sum.uniqueWins || 0),
+          maxStreak: sum.maxStreak || 0
+        }).then(function (res) {
+          toast(res.mode === "cloud" ? "已同步到雲端排行榜！" : "已記錄至本機年度榜（設定 Supabase 可跨裝置共享）");
+          loadList();
+        });
+      };
+      loadList();
+    });
+    return bd;
+  }
+
   function openTypeChart() {
     var els = ["grass", "earth", "thunder", "water", "wind"];
     var names = els.map(elementName);
@@ -2568,7 +2757,11 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       subj: subj,
       targetEnemy: battle.targetEnemy || 0,
       priority: playerPriority(),
-      spd: battleSpd(activeMon(), battle.pStages)
+      spd: battleSpd(activeMon(), battle.pStages),
+      // v3.8.9：每隻各自保存答題當刻的暴擊結果，避免後面那隻覆蓋前面那隻
+      crit: !!battle._critPending,
+      critChance: battle._critChance || 0,
+      critStreak: battle._critStreakAtRoll || 0
     });
   }
   function enqueueEnemyIntents() {
@@ -2618,6 +2811,9 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
         syncDoubleTarget();
         if (enemyGone(battle.enemy)) { next(); return; }
         battle._doubleContinue = next;
+        battle._critPending = !!act.crit;
+        battle._critChance = act.critChance || 0;
+        battle._critStreakAtRoll = act.critStreak || 0;
         runPlayerAction(act.factor, act.prefix || "", act.subj, function () {
           if (!battle || battle.over) return;
           next();
@@ -3395,6 +3591,8 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       setTimeout(function () { resolveAction(half); }, 450);
     } else if (battle.attempt === 1) {
       window.SFX.play("wrong");
+      // v3.8.9：第一次答錯即斷連擊（之後第二次答對由 1 重新計）
+      battle.critStreak = 0;
       battle.attempt = 2;
       battle.wrongChoices.push(i);
       battle.stats.wrong++;
@@ -3428,6 +3626,13 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
 
   function recordCorrect(subject) {
     battle.stats.correct++;
+    battle.critStreak = (battle.critStreak || 0) + 1;
+    var critChance = Math.min(0.85, 0.12 + battle.critStreak * 0.15);
+    battle._critChance = critChance;
+    battle._critPending = Math.random() < critChance;
+    battle._critStreakAtRoll = battle.critStreak;
+    if (battle._critPending) battle.stats.crits = (battle.stats.crits || 0) + 1;
+    if (battle.critStreak > (battle.stats.maxStreak || 0)) battle.stats.maxStreak = battle.critStreak;
     var add = 1 + (hasRelic("evo_catalyst") ? 1 : 0);
     state.subjectCorrect[subject] = (state.subjectCorrect[subject] || 0) + add;
     // subject badges
@@ -3445,14 +3650,23 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
     checkEvolutions();
   }
   function recordWrong(q) {
+    // v3.8.9：學識試煉在營地答錯時不在戰鬥中（battle 為 null），不可寫戰鬥用連擊紀錄
+    if (battle) {
+      battle.critStreak = 0;
+      battle._critPending = false;
+    }
     var exists = state.wrongNotes.some(function (n) { return n.id === q.id; });
     if (!exists) {
       state.wrongNotes.push({
         id: q.id, subject: q.subject, tier: q.tier, question: q.question,
         options: q.options.slice(), answerIndex: q.answerIndex, explanation: q.explanation,
-        floor: battle.floor
+        floor: battle ? battle.floor : climbNoteFloor()
       });
     }
+  }
+  function climbNoteFloor() {
+    var n = state && state.climbNode ? findClimbNode(state.climbNode) : null;
+    return ((state && state.climbAct) || 1) * 100 + (n ? n.row + 1 : 0);
   }
 
   function showExplain(prefix) {
@@ -3585,16 +3799,23 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       * ef.mult * factor * focusBonus * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
     if (battle._dmgBonus) dmg *= (1 + battle._dmgBonus);
     battle._dmgBonus = 0;
+    var isCrit = !!battle._critPending;
+    var critRatePct = Math.round((battle._critChance || 0.12) * 100);
+    var critStreakNow = battle._critStreakAtRoll || battle.critStreak || 0;
+    battle._critPending = false;
+    if (isCrit) dmg *= 2;
     dmg = Math.max(1, Math.round(dmg));
     e.hp = Math.max(0, e.hp - dmg);
     var moveName = normal ? "普通攻擊" : { thunder: "雷電衝擊", water: "水之波動", wind: "旋風斬", grass: "葉刃飛舞", earth: "大地投石" }[attEl];
-    var badges = (stab ? '<span class="log-badge">本系加成！</span>' : "") +
+    var badges = (isCrit ? '<span class="log-badge crit-hit">⚡ 暴擊×2！</span>' : "") +
+      (stab ? '<span class="log-badge">本系加成！</span>' : "") +
       (ef.label ? '<span class="log-badge">' + ef.label + "</span>" : "");
     window.SFX.play("attack");
     say(prefix + SPECIES[m.sid].name + " 使出" + moveName + "！" + badges.replace(/<[^>]+>/g, " "), function () {
-      animateAttack(attEl || "normal", "enemy", ef.mult > 1).then(function () {
+      animateAttack(attEl || "normal", "enemy", ef.mult > 1 || isCrit).then(function () {
         updateHuds();
-        say("造成 " + dmg + " 點傷害！" + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
+        var critNote = isCrit ? " ⚡ 暴擊！(連擊 " + critStreakNow + "，暴擊率 " + critRatePct + "%)" : "";
+        say("造成 " + dmg + " 點傷害！" + critNote + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
           if (e.hp <= 0) { onEnemyDefeated(); return; }
           showEvolutionThen(then);
         });
@@ -3740,12 +3961,18 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       var power = t.power || CFG.QUICK_STRIKE_POWER;
       var dmg = (battleAtk(m, battle.pStages) * 1.6 + 4 - battleDef(e, battle.eStages) * 0.4) * (CFG.DAMAGE_SCALE || 1)
         * ef.mult * factor * power * (stab ? CFG.STAB_MULT : 1) * masteryBonusMult() * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
+      var qCrit = !!battle._critPending;
+      var qCritRate = Math.round((battle._critChance || 0.12) * 100);
+      var qStreak = battle._critStreakAtRoll || battle.critStreak || 0;
+      battle._critPending = false;
+      if (qCrit) dmg *= 2;
       dmg = Math.max(1, Math.round(dmg));
       e.hp = Math.max(0, e.hp - dmg);
       window.SFX.play("attack");
-      animateAttack(attEl, "enemy", ef.mult > 1).then(function () {
+      animateAttack(attEl, "enemy", ef.mult > 1 || qCrit).then(function () {
         updateHuds();
-        say("先制攻擊造成 " + dmg + " 點傷害！" + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
+        var qCritNote = qCrit ? " ⚡ 暴擊！(連擊 " + qStreak + "，暴擊率 " + qCritRate + "%)" : "";
+        say("先制攻擊造成 " + dmg + " 點傷害！" + qCritNote + (stab ? " 本系加成！" : "") + (ef.label ? " " + ef.label : ""), function () {
           if (e.hp <= 0) { onEnemyDefeated(); return; }
           showEvolutionThen(then);
         });
@@ -3881,8 +4108,10 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
     // 全波次勝利
     var bonus = battle.waves.length > 1 ? CFG.GOLD_GAUNTLET_BONUS * (battle.tier) : 0;
     if (battle.firstTryBonus) {
-      state.gold += battle.firstTryBonus;
-      battle.goldEarned += battle.firstTryBonus;
+      var ftb = battle.firstTryBonus;
+      if (state.climbBuffs && state.climbBuffs.doubleFirstTryGold) ftb *= 2;
+      state.gold += ftb;
+      battle.goldEarned += ftb;
     }
     if (bonus) {
       state.gold += bonus;
@@ -3955,6 +4184,9 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       * ef.mult * (strong ? 1.4 : 1) * rand(CFG.DAMAGE_RANDOM_MIN, CFG.DAMAGE_RANDOM_MAX);
     var shielded = battle.shield;
     if (shielded) dmg = dmg * (1 - shielded);
+    // v3.8.9：錯題補給的本幕護盾（guardShield = 0.2）以前沒有任何地方讀取，現在真正減傷 20%
+    var guardBuff = climbGuardShield();
+    if (guardBuff) dmg = dmg * (1 - guardBuff);
     if (battle._socGuard) { dmg *= 0.85; battle._socGuard = false; }
     dmg = Math.max(1, Math.round(dmg));
     m.hp = Math.max(0, m.hp - dmg);
@@ -3972,7 +4204,7 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
           var pm = $("#player-mon"); if (pm) pm.classList.add("fainted");
           window.SFX.play("faint");
         }
-        say(SPECIES[m.sid].name + " 受到 " + dmg + " 點傷害！" + (shielded ? "（防禦減傷）" : "") + (ef.label ? " " + ef.label : ""), function () {
+        say(SPECIES[m.sid].name + " 受到 " + dmg + " 點傷害！" + (shielded ? "（防禦減傷）" : "") + (guardBuff ? "（補給護盾－" + Math.round(guardBuff * 100) + "%）" : "") + (ef.label ? " " + ef.label : ""), function () {
           updateHuds();
           then();
         });
@@ -4130,6 +4362,31 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
     if (levelUps.length) checkEvolutions();
     window.SFX.play("win");
     save();
+    var lbReport = null;
+    if (window.AnnualLeaderboard && state) {
+      var lbClass = "default";
+      try { lbClass = localStorage.getItem("sq_class_code") || "4A"; } catch (e) {}
+      var defeatedList = battle.double ? (battle.enemies || []) : (battle.waves || []);
+      var actClearedNum = (climbNode && climbNode.type === "boss") ? state.climbAct : 0;
+      lbReport = window.AnnualLeaderboard.recordBattleForSeason({
+        act: state.climbAct || 1,
+        row: climbNode ? climbNode.row : (battle.grindRow || 0),
+        nodeId: battle.climbNodeId || null,
+        isGrind: !!battle.isGrind,
+        isBoss: !!(climbNode && climbNode.type === "boss"),
+        defeated: defeatedList,
+        correct: (battle.stats && battle.stats.correct) || 0,
+        maxStreak: (battle.stats && battle.stats.maxStreak) || 0,
+        actCleared: actClearedNum
+      });
+      window.AnnualLeaderboard.submitScore({
+        classCode: lbClass,
+        playerName: state.trainerName,
+        score: lbReport.seasonScore,
+        wins: lbReport.uniqueWins,
+        maxStreak: (battle.stats && battle.stats.maxStreak) || 0
+      });
+    }
     var title = "戰鬥勝利！";
     if (climbNode && climbNode.type === "boss") {
       if (state.climbAct === 4) title = "👑 全科大師・傳說誕生！";
@@ -4146,6 +4403,7 @@ if (!bd || state.box.indexOf(m) < 0) return; // 只處理保管箱裡的精靈
       '<div class="result-stats">打倒 ' + (battle.double ? (battle.enemies || battle.waves).length : battle.waves.length) + " 隻　答對 " + battle.stats.correct + " 題　答錯 " + battle.stats.wrong +
       " 題<br>本場金幣 🪙 +" + battle.goldEarned + "（持有 " + state.gold + "）" +
       (climbNode && climbNode.type === "burn_elite" ? "<br>🔥 火焰鑰匙 +1" : "") +
+      (lbReport ? "<br>🏆 年度積分 +" + lbReport.gained + "（累計 " + lbReport.seasonScore + "）" + (lbReport.skippedGrindKills ? "・重複刷怪不計分 " + lbReport.skippedGrindKills + " 隻" : "") : "") +
       (expReports.length ? "<br><br><b>經驗值</b>" + (hasRelic("xp_stone") ? "（雙倍經驗石 ＋45%）" : "") + "<br>" + expReports.map(function (lu) {
         var line = esc(SPECIES[lu.mon.sid].name) + " 獲得 EXP ＋" + lu.amount;
         if (lu.gained > 0) {
